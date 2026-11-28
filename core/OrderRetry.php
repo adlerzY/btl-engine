@@ -407,3 +407,12 @@ final class BTL_Order_Retry
         }
     }
 }
+public static function summaryFor(WC_Order $order): array
+{
+    return [
+        'paymentState' => self::paymentState($order),
+        'fulfillmentSummary' => self::fulfillmentSummary($order),
+        'retryMode' => self::retryMode($order),
+        'payDeadline' => self::payDeadline($order),
+    ];
+}

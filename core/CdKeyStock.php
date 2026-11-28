@@ -197,11 +197,59 @@ final class BTL_CdKey_Stock
         $counts = self::cachedAvailableCountsForProduct($productId);
         return (int)($counts[$variationId] ?? 0);
     }
+
+    public static function availableCountsForProducts(array $productIds): array
+    {
+        global $wpdb;
+
+        $ids = array_values(array_unique(array_filter(array_map('intval', $productIds), static fn(int $id): bool => $id > 0)));
+        if (!$ids) {
+            return [];
+        }
+
+        $result = [];
+        $missing = [];
+
+        foreach ($ids as $id) {
+            $cached = BTL_Cache::get("stock_counts_product_{$id}", self::STOCK_DISPLAY_CACHE_GROUP);
+            if (is_array($cached)) {
+                $result[$id] = $cached;
+            } else {
+                $missing[] = $id;
+            }
+        }
+
+        if (!$missing) {
+            return $result;
+        }
+
+        $placeholders = implode(',', array_fill(0, count($missing), '%d'));
+        $rows = $wpdb->get_results($wpdb->prepare(
+            "SELECT product_id, variation_id, COUNT(*) AS row_count
+             FROM " . self::table() . "
+             WHERE product_id IN ({$placeholders}) AND status='available'
+             GROUP BY product_id, variation_id",
+            $missing
+        ));
+
+        foreach ($missing as $id) {
+            $result[$id] = [];
+        }
+
+        foreach ($rows ?: [] as $row) {
+            $result[(int)$row->product_id][(int)$row->variation_id] = (int)$row->row_count;
+        }
+
+        foreach ($missing as $id) {
+            BTL_Cache::set("stock_counts_product_{$id}", $result[$id], self::STOCK_DISPLAY_CACHE_GROUP, self::STOCK_DISPLAY_TTL);
+        }
+
+        return $result;
+    }
+
     private static function invalidateStockCache(int $productId, int $variationId): void
     {
-        BTL_Cache::delete("stock_count_{$productId}_{$variationId}", self::STOCK_DISPLAY_CACHE_GROUP);
         BTL_Cache::delete("stock_counts_product_{$productId}", self::STOCK_DISPLAY_CACHE_GROUP);
-        BTL_Cache::flushGroup(self::STOCK_DISPLAY_CACHE_GROUP);
         if (class_exists('BTL_GraphQL')) {
             BTL_GraphQL::invalidate_archive_pricing($productId);
         }

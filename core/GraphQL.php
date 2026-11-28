@@ -5,6 +5,8 @@ defined('ABSPATH') || exit;
 final class BTL_GraphQL
 {
     private static array $pendingRegionAliases = [];
+    private static array $termIndex = [];
+    private static array $archivePending = [];
 
     private static function assertTicketViewer(int $ticketId): void
     {
@@ -857,14 +859,13 @@ final class BTL_GraphQL
         return $value !== '' ? $value : null;
     },
 ]);
-
         register_graphql_field('VariableProduct', 'archivePricing', [
             'type' => 'ProductArchivePricing',
             'args' => [
                 'regionSlug' => ['type' => 'String'],
             ],
             'resolve' => static function ($product, $args) {
-                return BTL_GraphQL::archive_pricing(
+                return BTL_GraphQL::queue_archive_pricing(
                     (int)($product->databaseId ?? 0),
                     (string)($args['regionSlug'] ?? 'eu')
                 );
@@ -1379,6 +1380,39 @@ final class BTL_GraphQL
             ],
         ]);
 
+        register_graphql_object_type('SupportTicketUpdates', [
+            'fields' => [
+                'ticketStatus' => ['type' => 'String'],
+                'replies' => ['type' => ['list_of' => 'SupportTicketReply']],
+            ],
+        ]);
+
+        register_graphql_field('RootQuery', 'myTicketUpdates', [
+            'type' => 'SupportTicketUpdates',
+            'args' => [
+                'id' => ['type' => ['non_null' => 'Int']],
+                'afterReplyId' => ['type' => 'Int'],
+            ],
+            'resolve' => static function ($root, $args) {
+                if (!is_user_logged_in()) {
+                    throw new GraphQL\Error\UserError('باید وارد حساب کاربری شوید.');
+                }
+
+                $ticketId = (int)$args['id'];
+                $post = get_post($ticketId);
+                if (!$post || $post->post_type !== 'support_ticket') {
+                    return null;
+                }
+
+                self::assertTicketViewer($ticketId);
+
+                return [
+                    'ticketStatus' => BTL_Ticket_Replies::bucket((string) get_post_meta($ticketId, 'ticket_status', true)),
+                    'replies' => BTL_Ticket_Replies::since($ticketId, (int)($args['afterReplyId'] ?? 0)),
+                ];
+            },
+        ]);
+
         register_graphql_field('SupportTicket', 'linkedOrderId', [
             'type' => 'Int',
             'resolve' => static function ($ticket) {
@@ -1409,13 +1443,7 @@ final class BTL_GraphQL
             'type' => 'String',
             'resolve' => static function ($ticket) {
                 self::assertTicketViewer((int) $ticket->databaseId);
-                $raw = sanitize_key((string) get_post_meta($ticket->databaseId, 'ticket_status', true)) ?: 'open';
-
-                return match ($raw) {
-                    'answered', 'waiting_user' => 'answered',
-                    'closed', 'resolved' => 'closed',
-                    default => 'open',
-                };
+                return BTL_Ticket_Replies::bucket((string) get_post_meta($ticket->databaseId, 'ticket_status', true));
             },
         ]);
 
@@ -1536,10 +1564,9 @@ final class BTL_GraphQL
                     $content
                 );
 
-                $newStatus = $isStaff ? 'answered' : 'open';
-                update_post_meta($ticketId, 'ticket_status', $newStatus);
+                $status = BTL_Ticket_Replies::setStatus($ticketId, $isStaff ? 'waiting_user' : 'waiting_staff');
 
-                if ($isStaff) {
+                if ($isStaff && $ownerId) {
                     BTL_Notifications::push(
                         $ownerId,
                         'پاسخ جدید در تیکت شما',
@@ -1550,7 +1577,7 @@ final class BTL_GraphQL
 
                 return [
                     'success' => true,
-                    'ticketStatus' => $newStatus,
+                    'ticketStatus' => BTL_Ticket_Replies::bucket($status),
                 ];
             },
         ]);
@@ -1681,170 +1708,211 @@ final class BTL_GraphQL
         return $meta;
     }
 
+    private static function normalize_region_slug(string $regionSlug): string
+    {
+        $regionSlug = trim($regionSlug) !== '' ? trim($regionSlug) : 'eu';
+        $aliases = self::region_aliases($regionSlug);
+        return strtolower(trim((string)($aliases[0] ?? $regionSlug)));
+    }
+
+    private static function archive_cache_key(int $productId, string $region): string
+    {
+        return 'archive_pricing_' . $productId . '_' . md5(strtolower($region));
+    }
+
+    private static function empty_archive_pricing(): array
+    {
+        return [
+            'price' => null,
+            'regularPrice' => null,
+            'isAvailableInRegion' => false,
+            'commissionDiscountBadge' => false,
+        ];
+    }
+
+    public static function queue_archive_pricing(int $productId, string $regionSlug)
+    {
+        $region = self::normalize_region_slug($regionSlug);
+        $hit = BTL_Cache::get(self::archive_cache_key($productId, $region));
+        if (is_array($hit)) {
+            return $hit;
+        }
+
+        self::$archivePending[$region][$productId] = true;
+
+        return new \GraphQL\Deferred(static function () use ($productId, $region) {
+            $key = self::archive_cache_key($productId, $region);
+            $hit = BTL_Cache::get($key);
+            if (is_array($hit)) {
+                return $hit;
+            }
+
+            $ids = array_keys(self::$archivePending[$region] ?? []);
+            $ids[] = $productId;
+            self::$archivePending[$region] = [];
+            self::compute_archive_batch(array_values(array_unique($ids)), $region);
+
+            $hit = BTL_Cache::get($key);
+            return is_array($hit) ? $hit : self::empty_archive_pricing();
+        });
+    }
+
     public static function archive_pricing(int $product_id, string $region_slug): array
     {
-        $product_id = (int)$product_id;
-        $region_slug = trim($region_slug) !== '' ? trim($region_slug) : 'eu';
-        $regionAliases = self::region_aliases($region_slug);
-        $region_slug = strtolower(trim((string)($regionAliases[0] ?? $region_slug)));
+        $region = self::normalize_region_slug($region_slug);
+        $key = self::archive_cache_key($product_id, $region);
+        $hit = BTL_Cache::get($key);
+        if (is_array($hit)) {
+            return $hit;
+        }
 
-        return BTL_Cache::remember(
-            'archive_pricing_' . $product_id . '_' . md5(strtolower($region_slug)),
-            static function () use ($product_id, $region_slug): array {
-                $product = wc_get_product($product_id);
-                if (!$product || !$product->is_type('variable')) {
-                    return [
-                        'price' => null,
-                        'regularPrice' => null,
-                        'isAvailableInRegion' => false,
-                        'commissionDiscountBadge' => false,
-                    ];
-                }
+        self::compute_archive_batch([$product_id], $region);
+        $hit = BTL_Cache::get($key);
+        return is_array($hit) ? $hit : self::empty_archive_pricing();
+    }
 
-                $children = array_values(array_filter(array_map('intval', (array)$product->get_children())));
-                if (!$children) {
-                    return [
-                        'price' => null,
-                        'regularPrice' => null,
-                        'isAvailableInRegion' => false,
-                        'commissionDiscountBadge' => false,
-                    ];
-                }
+    private static function compute_archive_batch(array $productIds, string $region): void
+    {
+        global $wpdb;
 
-                $stockCounts = [];
-                if (class_exists('BTL_CdKey_Stock')) {
-                    // The CdKeyStock resolver batches this into one GROUP BY query per product.
-                    foreach ($children as $variationId) {
-                        $stockCounts[$variationId] = BTL_CdKey_Stock::cachedAvailableCount($product_id, $variationId);
-                    }
-                }
+        $productIds = array_values(array_unique(array_filter(array_map('intval', $productIds))));
+        if (!$productIds) {
+            return;
+        }
 
-                $targetAliases = self::region_aliases($region_slug);
-                $targetAliasLookup = array_fill_keys(array_map('strtolower', $targetAliases), true);
+        $placeholders = implode(',', array_fill(0, count($productIds), '%d'));
+        $rows = $wpdb->get_results($wpdb->prepare(
+            "SELECT ID, post_parent FROM {$wpdb->posts}
+             WHERE post_type='product_variation' AND post_status='publish' AND post_parent IN ({$placeholders})
+             ORDER BY menu_order ASC, ID ASC",
+            $productIds
+        ));
 
-                $global = [
-                    'direct' => null,
-                    'gift' => null,
-                    'code' => null,
-                    'hasDirectPrice' => false,
-                    'hasGiftOrCode' => false,
-                ];
-                $region = [
-                    'direct' => null,
-                    'gift' => null,
-                    'code' => null,
-                    'hasDirectPrice' => false,
-                    'hasGiftOrCode' => false,
-                ];
-                $hasRegionAttr = false;
-                $regionVariationCount = 0;
-                $regionCommissionDiscountBadge = false;
+        $childrenByProduct = [];
+        $allChildren = [];
+        foreach ($rows ?: [] as $row) {
+            $childrenByProduct[(int)$row->post_parent][] = (int)$row->ID;
+            $allChildren[] = (int)$row->ID;
+        }
 
-                $updateTier = static function (&$tier, $price, $regular): void {
-                    $price = self::parse_price_value($price);
-                    if ($price === null) return;
-                    $regular = self::parse_price_value($regular);
-                    if ($regular === null) $regular = $price;
-                    if ($tier === null || $price < $tier['price']) {
-                        $tier = ['price' => $price, 'regularPrice' => $regular];
-                    }
-                };
+        $meta = [];
+        foreach (array_chunk($allChildren, 400) as $chunk) {
+            $meta += self::load_archive_variation_meta($chunk);
+        }
 
-                $variationMeta = self::load_archive_variation_meta($children);
+        $stock = class_exists('BTL_CdKey_Stock') ? BTL_CdKey_Stock::availableCountsForProducts($productIds) : [];
 
-                foreach ($children as $variationId) {
-                    $meta = $variationMeta[$variationId] ?? [];
-                    if (!$meta) continue;
+        foreach ($productIds as $productId) {
+            $children = $childrenByProduct[$productId] ?? [];
+            $result = $children
+                ? self::build_archive_pricing($children, $meta, $stock[$productId] ?? [], $region)
+                : self::empty_archive_pricing();
+            BTL_Cache::set(self::archive_cache_key($productId, $region), $result, 'btl', HOUR_IN_SECONDS);
+        }
+    }
 
-                    $giftPrice = $meta['_btl_gift_final_price'] ?? '';
-                    $giftRegular = $meta['_btl_gift_regular_price'] ?? '';
-                    $codePrice = $meta['_btl_code_final_price'] ?? '';
-                    $codeRegular = $meta['_btl_code_regular_price'] ?? '';
-                    if ($giftRegular === '') $giftRegular = $giftPrice;
-                    if ($codeRegular === '') $codeRegular = $codePrice;
+    private static function build_archive_pricing(array $children, array $variationMeta, array $stockCounts, string $regionSlug): array
+    {
+        $targetLookup = array_fill_keys(array_map('strtolower', self::region_aliases($regionSlug)), true);
+        $blank = ['direct' => null, 'gift' => null, 'code' => null, 'hasDirectPrice' => false, 'hasGiftOrCode' => false];
+        $global = $blank;
+        $region = $blank;
+        $hasRegionAttr = false;
+        $regionCount = 0;
+        $badge = false;
 
-                    $giftPriceValue = self::parse_price_value($giftPrice);
-                    $giftRegularValue = self::parse_price_value($giftRegular);
-                    $codePriceValue = self::parse_price_value($codePrice);
-                    $codeRegularValue = self::parse_price_value($codeRegular);
-                    $commissionDiscountRaw = $meta['_btl_commission_discount'] ?? '';
-                $commissionDiscount = BTL_Price_Engine::priceValue($commissionDiscountRaw) ?? 0.0;
-                if ($commissionDiscountRaw !== '') {
-                    $commissionDiscountEnd = (int)($meta['_btl_commission_discount_end_at'] ?? 0);
-                    $commissionDiscount = $commissionDiscount > 0 && ($commissionDiscountEnd < 1 || time() <= $commissionDiscountEnd) ? $commissionDiscount : 0.0;
-                } else {
-                    $globalCommissionDiscount = BTL_Pricing_Settings::globalDiscount('commission');
-                    $commissionDiscount = !empty($globalCommissionDiscount['active']) ? (float)$globalCommissionDiscount['percent'] : 0.0;
-                }
+        $globalCommission = BTL_Pricing_Settings::globalDiscount('commission');
+        $globalCommissionPercent = !empty($globalCommission['active']) ? (float)$globalCommission['percent'] : 0.0;
 
-                    $directPrice = $meta['_price'] ?? '';
-                    $directRegular = $meta['_regular_price'] ?? '';
-                    $hasCodeStock = ((int)($stockCounts[$variationId] ?? 0)) > 0;
-                    $directPriceValue = self::parse_price_value($directPrice);
-                    $directRegularValue = self::parse_price_value($directRegular);
-                    $directValid = $directPriceValue !== null;
-                    $giftValid = $giftPriceValue !== null;
-                    $codeValid = $codePriceValue !== null && $hasCodeStock;
-                    $anyGiftOrCode = $giftPriceValue !== null || $codePriceValue !== null;
+        $updateTier = static function (&$tier, $price, $regular): void {
+            $price = self::parse_price_value($price);
+            if ($price === null) return;
+            $regular = self::parse_price_value($regular);
+            if ($regular === null) $regular = $price;
+            if ($tier === null || $price < $tier['price']) {
+                $tier = ['price' => $price, 'regularPrice' => $regular];
+            }
+        };
 
-                    if ($directValid) {
-                        $global['hasDirectPrice'] = true;
-                        $updateTier($global['direct'], $directPrice, $directRegular);
-                    }
-                    if ($anyGiftOrCode) $global['hasGiftOrCode'] = true;
-                    if ($giftValid) $updateTier($global['gift'], $giftPrice, $giftRegular);
-                    if ($codeValid) $updateTier($global['code'], $codePrice, $codeRegular);
+        foreach ($children as $variationId) {
+            $meta = $variationMeta[$variationId] ?? [];
+            if (!$meta) continue;
 
-                    $matchesRegion = false;
-                    $variationHasRegion = false;
-                    foreach ($meta as $key => $value) {
-                        if (strpos((string)$key, 'attribute_') !== 0) continue;
-                        $taxonomy = str_replace('attribute_', '', (string)$key);
-                        if (stripos($taxonomy, 'region') === false && stripos($taxonomy, 'ریجن') === false) continue;
-                        $value = trim((string)$value);
-                        if ($value === '') continue;
-                        $variationHasRegion = true;
-                        $aliases = self::region_aliases($value);
-                        $matchesRegion = (bool)array_intersect(array_keys($targetAliasLookup), array_map('strtolower', $aliases));
-                        break;
-                    }
+            $giftPrice = $meta['_btl_gift_final_price'] ?? '';
+            $giftRegular = $meta['_btl_gift_regular_price'] ?? '';
+            $codePrice = $meta['_btl_code_final_price'] ?? '';
+            $codeRegular = $meta['_btl_code_regular_price'] ?? '';
+            if ($giftRegular === '') $giftRegular = $giftPrice;
+            if ($codeRegular === '') $codeRegular = $codePrice;
+            $directPrice = $meta['_price'] ?? '';
+            $directRegular = $meta['_regular_price'] ?? '';
 
-                    if (!$variationHasRegion) {
-                        // Generic variations are part of the global fallback only.
-                        continue;
-                    }
+            $discountRaw = $meta['_btl_commission_discount'] ?? '';
+            if ($discountRaw !== '') {
+                $percent = BTL_Price_Engine::priceValue($discountRaw) ?? 0.0;
+                $end = (int)($meta['_btl_commission_discount_end_at'] ?? 0);
+                $commission = $percent > 0 && ($end < 1 || time() <= $end) ? $percent : 0.0;
+            } else {
+                $commission = $globalCommissionPercent;
+            }
 
-                    $hasRegionAttr = true;
-                    if (!$matchesRegion) continue;
-                    $regionVariationCount++;
-                    if ($commissionDiscount > 0) $regionCommissionDiscountBadge = true;
+            $directValid = self::parse_price_value($directPrice) !== null;
+            $giftValid = self::parse_price_value($giftPrice) !== null;
+            $codeBase = self::parse_price_value($codePrice) !== null;
+            $codeValid = $codeBase && ((int)($stockCounts[$variationId] ?? 0)) > 0;
+            $anyGiftOrCode = $giftValid || $codeBase;
 
-                    if ($directValid) {
-                        $region['hasDirectPrice'] = true;
-                        $updateTier($region['direct'], $directPrice, $directRegular);
-                    }
-                    if ($anyGiftOrCode) $region['hasGiftOrCode'] = true;
-                    if ($giftValid) $updateTier($region['gift'], $giftPrice, $giftRegular);
-                    if ($codeValid) $updateTier($region['code'], $codePrice, $codeRegular);
-                }
+            if ($directValid) {
+                $global['hasDirectPrice'] = true;
+                $updateTier($global['direct'], $directPrice, $directRegular);
+            }
+            if ($anyGiftOrCode) $global['hasGiftOrCode'] = true;
+            if ($giftValid) $updateTier($global['gift'], $giftPrice, $giftRegular);
+            if ($codeValid) $updateTier($global['code'], $codePrice, $codeRegular);
 
-                $target = $regionVariationCount > 0 ? $region : $global;
-                $picked = $target['direct'] ?? $target['gift'] ?? $target['code'] ?? null;
+            $variationHasRegion = false;
+            $matches = false;
+            foreach ($meta as $key => $value) {
+                if (strpos((string)$key, 'attribute_') !== 0) continue;
+                $taxonomy = str_replace('attribute_', '', (string)$key);
+                if (stripos($taxonomy, 'region') === false && stripos($taxonomy, 'ریجن') === false) continue;
+                $value = trim((string)$value);
+                if ($value === '') continue;
+                $variationHasRegion = true;
+                $matches = (bool)array_intersect(array_keys($targetLookup), array_map('strtolower', self::region_aliases($value)));
+                break;
+            }
 
-                $available = $hasRegionAttr
-                    ? $regionVariationCount > 0 && ($target['hasDirectPrice'] || $target['hasGiftOrCode'])
-                    : ($target['hasDirectPrice'] || $target['hasGiftOrCode'] || $picked !== null);
+            if (!$variationHasRegion) continue;
 
-                return [
-                    'price' => $picked !== null ? (string)$picked['price'] : null,
-                    'regularPrice' => $picked !== null ? (string)$picked['regularPrice'] : null,
-                    'isAvailableInRegion' => (bool)$available,
-                    'commissionDiscountBadge' => (bool)$regionCommissionDiscountBadge,
-                ];
-            },
-            'btl',
-            HOUR_IN_SECONDS
-        );
+            $hasRegionAttr = true;
+            if (!$matches) continue;
+
+            $regionCount++;
+            if ($commission > 0) $badge = true;
+
+            if ($directValid) {
+                $region['hasDirectPrice'] = true;
+                $updateTier($region['direct'], $directPrice, $directRegular);
+            }
+            if ($anyGiftOrCode) $region['hasGiftOrCode'] = true;
+            if ($giftValid) $updateTier($region['gift'], $giftPrice, $giftRegular);
+            if ($codeValid) $updateTier($region['code'], $codePrice, $codeRegular);
+        }
+
+        $target = $regionCount > 0 ? $region : $global;
+        $picked = $target['direct'] ?? $target['gift'] ?? $target['code'] ?? null;
+
+        $available = $hasRegionAttr
+            ? $regionCount > 0 && ($target['hasDirectPrice'] || $target['hasGiftOrCode'])
+            : ($target['hasDirectPrice'] || $target['hasGiftOrCode'] || $picked !== null);
+
+        return [
+            'price' => $picked !== null ? (string)$picked['price'] : null,
+            'regularPrice' => $picked !== null ? (string)$picked['regularPrice'] : null,
+            'isAvailableInRegion' => (bool)$available,
+            'commissionDiscountBadge' => (bool)$badge,
+        ];
     }
 
     public static function variation_cards(int $product_id): array
@@ -1856,23 +1924,31 @@ final class BTL_GraphQL
                 return [];
             }
 
-            $children = $product->get_children();
-
+            $children = array_values(array_filter(array_map('intval', (array)$product->get_children())));
             if (!$children) {
                 return [];
             }
+
+            _prime_post_caches($children, false, true);
+            update_meta_cache('post', $children);
 
             $byId = self::load_variation_objects($children);
             if (!$byId) {
                 return [];
             }
 
+            self::preload_attribute_terms($byId);
+            self::preload_variation_images($byId);
+
             $cards = [];
-            foreach ($children as $variation_id) {
-                $variation = $byId[(int) $variation_id] ?? null;
-                if (!$variation) continue;
-                if (get_post_status((int) $variation_id) !== 'publish') continue;
+            foreach ($children as $variationId) {
+                $variation = $byId[$variationId] ?? null;
+                if (!$variation || $variation->get_status() !== 'publish') {
+                    continue;
+                }
+
                 $card = BTL_GraphQL::build_card($variation, $product);
+
                 if (!$variation->is_purchasable()) {
                     $card['price'] = '';
                     $card['regularPrice'] = '';
@@ -1882,11 +1958,70 @@ final class BTL_GraphQL
                     $card['codePrice'] = 'disabled';
                     $card['codeRegularPrice'] = 'disabled';
                 }
+
                 $cards[] = $card;
             }
 
             return $cards;
         }, 'btl', HOUR_IN_SECONDS);
+    }
+
+    private static function preload_attribute_terms(array $variations): void
+    {
+        $wanted = [];
+
+        foreach ($variations as $variation) {
+            foreach ((array)$variation->get_variation_attributes() as $key => $value) {
+                $taxonomy = str_replace('attribute_', '', (string)$key);
+                $value = (string)$value;
+                if ($value === '' || !taxonomy_exists($taxonomy)) {
+                    continue;
+                }
+                $wanted[$taxonomy][$value] = true;
+            }
+        }
+
+        foreach ($wanted as $taxonomy => $slugs) {
+            $terms = get_terms([
+                'taxonomy' => $taxonomy,
+                'slug' => array_map('strval', array_keys($slugs)),
+                'hide_empty' => false,
+                'update_term_meta_cache' => true,
+            ]);
+
+            if (is_wp_error($terms)) {
+                continue;
+            }
+
+            foreach ($terms as $term) {
+                self::$termIndex[$taxonomy][$term->slug] = $term;
+            }
+        }
+    }
+
+    private static function preload_variation_images(array $variations): void
+    {
+        $ids = [];
+
+        foreach ($variations as $variation) {
+            $id = (int)$variation->get_meta('_thumbnail_id');
+            if ($id > 0) {
+                $ids[$id] = true;
+            }
+        }
+
+        foreach (self::$termIndex as $terms) {
+            foreach ($terms as $term) {
+                $flag = (int)get_term_meta($term->term_id, 'attribute_flag', true);
+                if ($flag > 0) {
+                    $ids[$flag] = true;
+                }
+            }
+        }
+
+        if ($ids) {
+            _prime_post_caches(array_keys($ids), false, true);
+        }
     }
 
     private static function build_card(WC_Product $variation, WC_Product $parent): array
@@ -1963,6 +2098,10 @@ final class BTL_GraphQL
 
     private static function term(string $taxonomy, string $slug)
     {
+        if (isset(self::$termIndex[$taxonomy]) && array_key_exists($slug, self::$termIndex[$taxonomy])) {
+            return self::$termIndex[$taxonomy][$slug];
+        }
+
         return BTL_Cache::remember(
             "{$taxonomy}_{$slug}",
             static function () use ($taxonomy, $slug) {

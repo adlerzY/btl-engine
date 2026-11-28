@@ -127,7 +127,9 @@ final class BTL_Admin_Tickets
 
                 $metaQuery = [];
                 if ($status !== '' && $status !== 'all') {
-                    $values = $status === 'open' ? ['open', 'claimed', 'waiting_staff', 'answered'] : ($status === 'waiting_user' ? ['waiting_user', 'answered'] : [$status]);
+                    $values = $status === 'open'
+                        ? BTL_Ticket_Replies::metaValues('open')
+                        : ($status === 'waiting_user' ? BTL_Ticket_Replies::metaValues('answered') : [$status]);
                     $metaQuery[] = ['key' => 'ticket_status', 'value' => $values, 'compare' => 'IN'];
                 }
                 if ($mineOnly) {
@@ -396,8 +398,7 @@ final class BTL_Admin_Tickets
 
     private static function normalizedStatus(int $ticketId): string
     {
-        $status = sanitize_key((string)get_post_meta($ticketId, 'ticket_status', true)) ?: 'open';
-        return $status === 'answered' ? 'waiting_user' : $status;
+        return BTL_Ticket_Replies::canonical((string)get_post_meta($ticketId, 'ticket_status', true));
     }
 
     private static function replyPayload(array $reply): array
@@ -434,13 +435,9 @@ final class BTL_Admin_Tickets
 
     private static function transition(int $ticketId, string $status, string $eventType): void
     {
-        $previous = sanitize_key((string)get_post_meta($ticketId, 'ticket_status', true)) ?: 'open';
-        update_post_meta($ticketId, 'ticket_status', $status);
+        $previous = self::normalizedStatus($ticketId);
+        $status = BTL_Ticket_Replies::setStatus($ticketId, $status);
         self::recordEvent($ticketId, $eventType, null, $previous, $status);
-        foreach ([10, 20, 50] as $limit) {
-            BTL_Cache::delete('admin_open_tickets_' . $limit);
-        }
-        BTL_Cache::delete('admin_open_tickets_count');
         if (in_array($status, ['resolved', 'closed'], true)) {
             global $wpdb;
             $wpdb->delete(self::claimsTable(), ['ticket_id' => $ticketId], ['%d']);

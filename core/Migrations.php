@@ -6,7 +6,7 @@ final class BTL_Migrations
     private const OPTION = 'btl_schema_version';
     private const ATTEMPT_OPTION = 'btl_schema_upgrade_attempt';
     private const RETRY_BACKOFF = 900;
-    private const VERSION = 16;
+    private const VERSION = 17;
 
     public static function boot(): void { add_action('init', [self::class, 'maybe_upgrade'], 4); }
     public static function maybe_upgrade(): void
@@ -44,6 +44,7 @@ final class BTL_Migrations
         if(class_exists('BTL_Notifications')&&is_callable(['BTL_Notifications','maybe_add_type_column'])){
             try{BTL_Notifications::maybe_add_type_column();}catch(Throwable $e){$success=false;BTL_Helpers::logger('Migration: notification type column update failed');}
         }
+        if($success && !self::migrate_ticket_status())$success=false;
         if($success){
             update_option(self::OPTION,self::VERSION,false);
             delete_option(self::ATTEMPT_OPTION);
@@ -54,6 +55,19 @@ final class BTL_Migrations
             if (class_exists('BTL_Otp')) { BTL_Otp::schedule_cleanup(); }
             if (class_exists('BTL_Login_Throttle')) { BTL_Login_Throttle::schedule_cleanup(); }
         }
+    }
+
+    private static function migrate_ticket_status(): bool
+    {
+        global $wpdb;
+        $wpdb->last_error = '';
+        $wpdb->query($wpdb->prepare(
+            "UPDATE {$wpdb->postmeta} SET meta_value=%s WHERE meta_key=%s AND meta_value=%s",
+            'waiting_user',
+            'ticket_status',
+            'answered'
+        ));
+        return $wpdb->last_error === '';
     }
 
     private static function migrate_pricing_model(): bool

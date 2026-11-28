@@ -94,6 +94,62 @@ final class BTL_Customer_Orders
             'outputFields'=>['result'=>['type'=>'BtlCartRevalidationResult']],
             'mutateAndGetPayload'=>static fn($input) => ['result'=>self::revalidateCart((array)$input)],
         ]);
+
+        register_graphql_object_type('BtlMyOrderMeta', ['fields' => [
+            'key' => ['type' => 'String'],
+            'value' => ['type' => 'String'],
+        ]]);
+        register_graphql_object_type('BtlMyOrderProduct', ['fields' => [
+            'databaseId' => ['type' => 'Int'],
+            'name' => ['type' => 'String'],
+        ]]);
+        register_graphql_object_type('BtlMyOrderProductEdge', ['fields' => [
+            'node' => ['type' => 'BtlMyOrderProduct'],
+        ]]);
+        register_graphql_object_type('BtlMyOrderItem', ['fields' => [
+            'id' => ['type' => 'ID'],
+            'databaseId' => ['type' => 'Int'],
+            'quantity' => ['type' => 'Int'],
+            'total' => ['type' => 'String'],
+            'fulfillmentStatus' => ['type' => 'String'],
+            'cdkeyReady' => ['type' => 'Boolean'],
+            'btlProductId' => ['type' => 'Int'],
+            'btlVariationId' => ['type' => 'Int'],
+            'btlUnitPrice' => ['type' => 'Float'],
+            'product' => ['type' => 'BtlMyOrderProductEdge'],
+            'metaData' => ['type' => ['list_of' => 'BtlMyOrderMeta']],
+        ]]);
+        register_graphql_object_type('BtlMyOrderItems', ['fields' => [
+            'nodes' => ['type' => ['list_of' => 'BtlMyOrderItem']],
+        ]]);
+        register_graphql_object_type('BtlMyOrder', ['fields' => [
+            'id' => ['type' => 'ID'],
+            'databaseId' => ['type' => 'Int'],
+            'orderNumber' => ['type' => 'String'],
+            'status' => ['type' => 'String'],
+            'date' => ['type' => 'String'],
+            'cancelledAt' => ['type' => 'String'],
+            'total' => ['type' => 'String'],
+            'paymentState' => ['type' => 'String'],
+            'fulfillmentSummary' => ['type' => 'String'],
+            'retryMode' => ['type' => 'String'],
+            'payDeadline' => ['type' => 'String'],
+            'lineItems' => ['type' => 'BtlMyOrderItems'],
+        ]]);
+        register_graphql_object_type('BtlMyOrderConnection', ['fields' => [
+            'nodes' => ['type' => ['list_of' => 'BtlMyOrder']],
+            'pageInfo' => ['type' => 'BtlCursorPageInfo'],
+        ]]);
+        register_graphql_field('RootQuery', 'myOrders', [
+            'type' => 'BtlMyOrderConnection',
+            'args' => [
+                'first' => ['type' => 'Int'],
+                'after' => ['type' => 'String'],
+                'statuses' => ['type' => ['list_of' => 'String']],
+                'search' => ['type' => 'String'],
+            ],
+            'resolve' => static fn($root, $args) => self::myOrders((array)$args),
+        ]);
     }
 
     private static function submit(array $input): array
@@ -581,6 +637,134 @@ final class BTL_Customer_Orders
             'paymentUrl' => $paymentUrl,
         ];
     }
+    private static function myOrders(array $args): array
+    {
+        if (!is_user_logged_in()) {
+            throw new GraphQL\Error\UserError('باید وارد حساب کاربری شوید.');
+        }
+
+        $userId = get_current_user_id();
+        $first = min(max((int)($args['first'] ?? 10), 1), 30);
+        $offset = BTL_Customer_Tickets::decodeCursor($args['after'] ?? null);
+
+        $default = array_map(static fn($key): string => str_replace('wc-', '', (string)$key), array_keys(wc_get_order_statuses()));
+        $allowed = array_merge($default, ['checkout-draft']);
+        $requested = array_map(static fn($value): string => str_replace('_', '-', strtolower((string)$value)), (array)($args['statuses'] ?? []));
+        $statuses = array_values(array_intersect($requested, $allowed));
+        if (!$statuses) {
+            $statuses = $default;
+        }
+
+        $search = strtr((string)($args['search'] ?? ''), [
+            '۰' => '0', '۱' => '1', '۲' => '2', '۳' => '3', '۴' => '4',
+            '۵' => '5', '۶' => '6', '۷' => '7', '۸' => '8', '۹' => '9',
+            '٠' => '0', '١' => '1', '٢' => '2', '٣' => '3', '٤' => '4',
+            '٥' => '5', '٦' => '6', '٧' => '7', '٨' => '8', '٩' => '9',
+        ]);
+        $search = (string) preg_replace('/\D/', '', $search);
+
+        $base = [
+            'customer_id' => $userId,
+            'status' => $statuses,
+            'orderby' => 'date',
+            'order' => 'DESC',
+            'return' => 'objects',
+        ];
+
+        if ($search !== '') {
+            $all = wc_get_orders($base + ['limit' => 200]);
+            $matched = array_values(array_filter(
+                $all,
+                static fn($order): bool => $order instanceof WC_Order && str_contains((string)$order->get_order_number(), $search)
+            ));
+            $orders = array_slice($matched, $offset, $first + 1);
+        } else {
+            $orders = wc_get_orders($base + ['limit' => $first + 1, 'offset' => $offset]);
+        }
+
+        $hasNext = count($orders) > $first;
+        $orders = array_slice($orders, 0, $first);
+
+        $orderIds = array_map(static fn(WC_Order $order): int => (int)$order->get_id(), $orders);
+        $cdCounts = $orderIds ? BTL_Secure_Fields::countsByOrders($orderIds, 'cdkey') : [];
+
+        return [
+            'nodes' => array_map(
+                static fn(WC_Order $order): array => self::myOrderPayload($order, $cdCounts[(int)$order->get_id()] ?? []),
+                $orders
+            ),
+            'pageInfo' => [
+                'hasNextPage' => $hasNext,
+                'endCursor' => BTL_Customer_Tickets::encodeCursor($offset + count($orders)),
+            ],
+        ];
+    }
+
+    private static function myOrderPayload(WC_Order $order, array $cdCounts): array
+    {
+        $summary = BTL_Order_Retry::summaryFor($order);
+        $status = $order->get_status();
+
+        $cancelledAt = null;
+        if (in_array($status, ['cancelled', 'failed'], true)) {
+            $explicit = (string)$order->get_meta('_btl_user_cancelled_at');
+            if ($explicit === '') {
+                $explicit = (string)$order->get_meta('_btl_auto_cancelled_at');
+            }
+            $modified = $order->get_date_modified();
+            $cancelledAt = $explicit !== '' ? $explicit : ($modified ? $modified->date('c') : null);
+        }
+
+        $items = [];
+        foreach ($order->get_items('line_item') as $itemId => $item) {
+            if (!$item instanceof WC_Order_Item_Product) {
+                continue;
+            }
+
+            $quantity = max(1, (int)$item->get_quantity());
+            $delivery = sanitize_key((string)$item->get_meta('روش تحویل'));
+
+            $metaData = [];
+            foreach (['روش تحویل', 'ریجن', 'ویژگی'] as $key) {
+                $value = $item->get_meta($key);
+                if (is_scalar($value) && (string)$value !== '') {
+                    $metaData[] = ['key' => $key, 'value' => (string)$value];
+                }
+            }
+
+            $items[] = [
+                'id' => 'item_' . (int)$itemId,
+                'databaseId' => (int)$itemId,
+                'quantity' => $quantity,
+                'total' => (string)$item->get_total(),
+                'fulfillmentStatus' => sanitize_key((string)$item->get_meta('_fulfillment_status')) ?: 'queued',
+                'cdkeyReady' => $delivery === 'code' && (int)($cdCounts[(int)$itemId] ?? 0) >= $quantity,
+                'btlProductId' => (int)$item->get_product_id(),
+                'btlVariationId' => (int)$item->get_variation_id(),
+                'btlUnitPrice' => round((float)$item->get_total() / $quantity, 2),
+                'product' => ['node' => ['databaseId' => (int)$item->get_product_id(), 'name' => $item->get_name()]],
+                'metaData' => $metaData,
+            ];
+        }
+
+        $created = $order->get_date_created();
+
+        return [
+            'id' => 'order_' . (int)$order->get_id(),
+            'databaseId' => (int)$order->get_id(),
+            'orderNumber' => (string)$order->get_order_number(),
+            'status' => strtoupper(str_replace('-', '_', $status)),
+            'date' => $created ? $created->date('c') : null,
+            'cancelledAt' => $cancelledAt,
+            'total' => (string)$order->get_total(),
+            'paymentState' => $summary['paymentState'],
+            'fulfillmentSummary' => $summary['fulfillmentSummary'],
+            'retryMode' => $summary['retryMode'],
+            'payDeadline' => $summary['payDeadline'],
+            'lineItems' => ['nodes' => $items],
+        ];
+    }
+
     private static function variationRegionValue(WC_Product $product): ?string
     {
         if (!$product->is_type('variation')) return null;

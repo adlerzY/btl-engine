@@ -49,15 +49,9 @@ final class BTL_Customer_Tickets
 
                 $status = trim((string)($args['status'] ?? ''));
                 if ($status !== '' && $status !== 'ALL') {
-                    $statusGroups = [
-                        'open' => ['open', 'claimed', 'waiting_staff'],
-                        'answered' => ['answered', 'waiting_user'],
-                        'closed' => ['closed', 'resolved'],
-                    ];
-                    $statusKey = sanitize_key($status);
                     $metaQuery[] = [
                         'key' => 'ticket_status',
-                        'value' => $statusGroups[$statusKey] ?? [$statusKey],
+                        'value' => BTL_Ticket_Replies::metaValues(sanitize_key($status)),
                         'compare' => 'IN',
                     ];
                 }
@@ -98,62 +92,62 @@ final class BTL_Customer_Tickets
         ]);
 
         if (btl_is_admin_graphql_request()) {
-        register_graphql_field('RootQuery', 'adminOpenTickets', [
-            'type' => ['list_of' => 'SupportTicket'],
-            'args' => [
-                'first' => ['type' => 'Int'],
-            ],
-            'resolve' => static function ($root, $args, $context) {
-                if (!BTL_Admin_Permissions::can(get_current_user_id(), 'tickets.read')) {
-                    throw new GraphQL\Error\UserError('دسترسی غیرمجاز.');
-                }
+            register_graphql_field('RootQuery', 'adminOpenTickets', [
+                'type' => ['list_of' => 'SupportTicket'],
+                'args' => [
+                    'first' => ['type' => 'Int'],
+                ],
+                'resolve' => static function ($root, $args, $context) {
+                    if (!BTL_Admin_Permissions::can(get_current_user_id(), 'tickets.read')) {
+                        throw new GraphQL\Error\UserError('دسترسی غیرمجاز.');
+                    }
 
-                $first = min(max((int)($args['first'] ?? 10), 1), 50);
+                    $first = min(max((int)($args['first'] ?? 10), 1), 50);
 
-                $posts = BTL_Cache::remember("admin_open_tickets_{$first}", static function () use ($first) {
-                    $query = new WP_Query([
-                        'post_type' => 'support_ticket',
-                        'post_status' => 'publish',
-                        'posts_per_page' => $first,
-                        'orderby' => 'date',
-                        'order' => 'ASC',
-                        'meta_query' => [[
-                            'key' => 'ticket_status',
-                            'value' => ['open', 'claimed', 'waiting_staff', 'answered'],
-                            'compare' => 'IN',
-                        ]],
-                    ]);
+                    $posts = BTL_Cache::remember("admin_open_tickets_{$first}", static function () use ($first) {
+                        $query = new WP_Query([
+                            'post_type' => 'support_ticket',
+                            'post_status' => 'publish',
+                            'posts_per_page' => $first,
+                            'orderby' => 'date',
+                            'order' => 'ASC',
+                            'meta_query' => [[
+                                'key' => 'ticket_status',
+                                'value' => ['open', 'claimed', 'waiting_staff'],
+                                'compare' => 'IN',
+                            ]],
+                        ]);
 
-                    return $query->posts;
-                }, 'btl', 60);
+                        return $query->posts;
+                    }, 'btl', 60);
 
-                return array_map(
-                    static fn($post) => WPGraphQL\Data\DataSource::resolve_post_object($post->ID, $context),
-                    $posts
-                );
-            },
-        ]);
+                    return array_map(
+                        static fn($post) => WPGraphQL\Data\DataSource::resolve_post_object($post->ID, $context),
+                        $posts
+                    );
+                },
+            ]);
 
-        register_graphql_field('RootQuery', 'adminOpenTicketsCount', [
-            'type' => 'Int',
-            'resolve' => static function () {
-                if (!BTL_Admin_Permissions::can(get_current_user_id(), 'tickets.read')) {
-                    return 0;
-                }
+            register_graphql_field('RootQuery', 'adminOpenTicketsCount', [
+                'type' => 'Int',
+                'resolve' => static function () {
+                    if (!BTL_Admin_Permissions::can(get_current_user_id(), 'tickets.read')) {
+                        return 0;
+                    }
 
-                return (int) BTL_Cache::remember('admin_open_tickets_count', static function () {
-                    global $wpdb;
+                    return (int) BTL_Cache::remember('admin_open_tickets_count', static function () {
+                        global $wpdb;
 
-                    return (int) $wpdb->get_var($wpdb->prepare(
-                        "SELECT COUNT(*) FROM {$wpdb->posts} p
-                         INNER JOIN {$wpdb->postmeta} pm ON pm.post_id = p.ID
-                         WHERE p.post_type = %s AND p.post_status = %s
-                           AND pm.meta_key = %s AND pm.meta_value IN (%s,%s,%s,%s)",
-                        'support_ticket', 'publish', 'ticket_status', 'open', 'claimed', 'waiting_staff', 'answered'
-                    ));
-                }, 'btl', 60);
-            },
-        ]);
+                        return (int) $wpdb->get_var($wpdb->prepare(
+                            "SELECT COUNT(*) FROM {$wpdb->posts} p
+                             INNER JOIN {$wpdb->postmeta} pm ON pm.post_id = p.ID
+                             WHERE p.post_type = %s AND p.post_status = %s
+                               AND pm.meta_key = %s AND pm.meta_value IN (%s,%s,%s)",
+                            'support_ticket', 'publish', 'ticket_status', 'open', 'claimed', 'waiting_staff'
+                        ));
+                    }, 'btl', 60);
+                },
+            ]);
         }
     }
 

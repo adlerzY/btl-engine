@@ -52,7 +52,7 @@ final class BTL_Ticket_Admin
         if (!wp_verify_nonce($_POST['nonce'] ?? '', 'btl_ticket_reply_' . $ticketId)) wp_send_json_error('نشست نامعتبر', 403);
 
         BTL_Ticket_Replies::add($ticketId, get_current_user_id(), 'staff', $content);
-        update_post_meta($ticketId, 'ticket_status', 'answered');
+        BTL_Ticket_Replies::setStatus($ticketId, 'waiting_user');
 
         $ownerId = (int)get_post_meta($ticketId, 'customer_id', true);
         if ($ownerId) {
