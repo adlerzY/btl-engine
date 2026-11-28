@@ -405,6 +405,8 @@ final class BTL_Order_Retry
         } finally {
             self::unlock($lock);
         }
+    }
+
     public static function summaryFor(WC_Order $order): array
     {
         return [
