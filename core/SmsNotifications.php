@@ -201,13 +201,25 @@ final class BTL_Sms_Notifications
 
     private static function staffPhones(): array
     {
-        if (!class_exists('BTL_Admin_Permissions')) {
+        if (!defined('NIRSMS_ADMIN_RECIPIENTS')) {
+            return [];
+        }
+
+        $configuredPhones = constant('NIRSMS_ADMIN_RECIPIENTS');
+
+        if (!is_array($configuredPhones)) {
             return [];
         }
 
         $phones = [];
-        foreach (BTL_Admin_Permissions::staffUserIds() as $staffId) {
-            $phone = self::normalizePhone((string) get_user_meta((int) $staffId, 'btl_phone', true));
+
+        foreach ($configuredPhones as $rawPhone) {
+            if (!is_scalar($rawPhone)) {
+                continue;
+            }
+
+            $phone = self::normalizePhone((string) $rawPhone);
+
             if ($phone !== '') {
                 $phones[$phone] = $phone;
             }
