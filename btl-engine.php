@@ -10,6 +10,8 @@
 defined('ABSPATH') || exit;
 
 require_once __DIR__ . '/core/bootstrap.php';
+require_once __DIR__ . '/core/SmsNotifications.php';
+BTL_Sms_Notifications::boot();
 
 register_activation_hook(__FILE__, function () {
     if (version_compare(PHP_VERSION, '8.0', '<')
@@ -43,6 +45,9 @@ register_deactivation_hook(__FILE__, function () {
         'btl_otp_cleanup',
         'btl_login_attempts_cleanup',
         'btl_pricing_discount_boundary',
+        'btl_sms_send_payment',
+        'btl_sms_send_new_ticket',
+        'btl_sms_send_ticket_reply',
     ];
     if (function_exists('as_unschedule_all_actions')) {
         foreach ($hooks as $hook) {

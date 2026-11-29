@@ -38,13 +38,24 @@ final class BTL_Ticket_Replies
     public static function add(int $ticketId, int $authorId, string $role, string $content): int
     {
         global $wpdb;
-        $wpdb->insert(self::table(), [
+        $inserted = $wpdb->insert(self::table(), [
             'ticket_id' => $ticketId,
             'author_id' => $authorId,
             'author_role' => $role,
             'content' => $content,
         ]);
-        return (int)$wpdb->insert_id;
+
+        if ($inserted === false) {
+            BTL_Helpers::logger('Ticket reply insert failed for ticket ' . $ticketId);
+            return 0;
+        }
+
+        $replyId = (int) $wpdb->insert_id;
+        if ($replyId > 0 && $role === 'staff') {
+            do_action('btl_ticket_staff_reply_added', $ticketId, $replyId);
+        }
+
+        return $replyId;
     }
 
     public static function forTicket(int $ticketId): array
