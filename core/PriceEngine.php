@@ -629,7 +629,7 @@ final class BTL_Price_Engine
         }
 
         $rates = [];
-        foreach (['USD', 'EUR', 'TRY', 'UAH'] as $currency) {
+        foreach (BTL_Pricing_Settings::currencies() as $currency) {
             $resolved = self::resolveRate($currency);
             if ($resolved['rate'] !== null) $rates[$currency] = $resolved['rate'];
         }
@@ -648,7 +648,7 @@ final class BTL_Price_Engine
     public static function rateStatus(): array
     {
         $result = [];
-        foreach (['USD', 'EUR', 'TRY', 'UAH'] as $currency) {
+        foreach (BTL_Pricing_Settings::currencies() as $currency) {
             $result[$currency] = self::resolveRate($currency);
         }
         return $result;
@@ -663,7 +663,7 @@ final class BTL_Price_Engine
         $settings = get_option('btl_pricing_settings', []);
         $fields = [
             'USD'=>'usd_manual_fallback_rate', 'EUR'=>'eur_manual_fallback_rate',
-            'TRY'=>'try_manual_fallback_rate', 'UAH'=>'uah_manual_fallback_rate',
+            'UAH'=>'uah_manual_fallback_rate',
         ];
         $manual = is_array($settings) ? self::priceValue($settings[$fields[$currency] ?? ''] ?? null) : null;
         if ($manual !== null && $manual > 0) return ['rate' => $manual, 'source' => 'manual', 'fetchedAt' => null];

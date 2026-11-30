@@ -123,7 +123,6 @@ final class BTL_Rate_Sync
         $manualFields = [
             'USD' => 'usd_manual_fallback_rate',
             'EUR' => 'eur_manual_fallback_rate',
-            'TRY' => 'try_manual_fallback_rate',
             'UAH' => 'uah_manual_fallback_rate',
         ];
         $changedCurrencies = [];

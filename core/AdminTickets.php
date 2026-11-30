@@ -69,6 +69,7 @@ final class BTL_Admin_Tickets
                 'assigneeId' => ['type' => 'Int'],
                 'assigneeName' => ['type' => 'String'],
                 'claimExpiresAt' => ['type' => 'String'],
+                'content' => ['type' => 'String'],
             ],
         ]);
         register_graphql_object_type('BtlAdminTicketReply', [
@@ -214,7 +215,7 @@ final class BTL_Admin_Tickets
                 $events = self::events((int)$post->ID, false);
                 $notes = self::events((int)$post->ID, true);
                 return [
-                    'ticket' => self::ticketPayload($post),
+                    'ticket' => self::ticketPayload($post) + ['content' => trim(wp_specialchars_decode(wp_strip_all_tags((string)$post->post_content), ENT_QUOTES))],
                     'replies' => array_map([self::class, 'replyPayload'], $replies),
                     'events' => $events,
                     'internalNotes' => $notes,

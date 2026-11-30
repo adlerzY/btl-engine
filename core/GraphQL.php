@@ -302,7 +302,7 @@ final class BTL_GraphQL
 
     public static function invalidate_region_cache(): void
     {
-        foreach (['eu', 'us', 'tr', 'ua'] as $region) {
+        foreach (array_keys(BTL_Region_Registry::all()) as $region) {
             BTL_Cache::delete(self::region_cache_key(self::region_aliases($region)), 'btl_regions');
         }
     }
@@ -638,7 +638,7 @@ final class BTL_GraphQL
 
                 if (!$apiConfigured) {
                     $displayStatus = 'manual';
-                } elseif ($apiHealthy && $availableRates >= 4) {
+                } elseif ($apiHealthy && $availableRates >= count($rateStatus)) {
                     $displayStatus = 'healthy';
                 } elseif ($apiHealthy) {
                     $displayStatus = 'partial';
@@ -1616,7 +1616,7 @@ final class BTL_GraphQL
         $product_id = (int)$product_id;
         if ($product_id < 1) return;
 
-        foreach (['eu', 'us', 'tr', 'ua'] as $region) {
+        foreach (['eu', 'us', 'ua'] as $region) {
             BTL_Cache::delete(
                 'archive_pricing_' . $product_id . '_' . md5(strtolower($region)),
                 'btl'

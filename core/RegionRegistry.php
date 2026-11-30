@@ -7,9 +7,11 @@ final class BTL_Region_Registry
     private const REGIONS = [
         'eu' => ['label' => 'Europe', 'currency' => 'EUR', 'symbol' => '€', 'aliases' => ['eu', 'eu-global', 'اروپا', 'europe']],
         'us' => ['label' => 'US', 'currency' => 'USD', 'symbol' => '$', 'aliases' => ['us', 'امریکا', 'آمریکا', 'america', 'usa']],
-        'tr' => ['label' => 'Turkey', 'currency' => 'TRY', 'symbol' => '₺', 'aliases' => ['tr', 'ترکیه', 'turkey']],
         'ua' => ['label' => 'Ukraine', 'currency' => 'UAH', 'symbol' => '₴', 'aliases' => ['ua', 'اوکراین', 'ukraine']],
     ];
+
+    private static ?array $lookup = null;
+    private static array $expanded = [];
 
     public static function all(): array { return self::REGIONS; }
 
@@ -17,18 +19,16 @@ final class BTL_Region_Registry
     {
         $needle = self::lower(trim($value));
         if ($needle === '') return null;
-        foreach (self::REGIONS as $region => $config) {
-            foreach ($config['aliases'] as $alias) {
-                if ($needle === self::lower($alias)) return $region;
-            }
-        }
-        return null;
+        $map = self::lookup();
+        if (isset($map[$needle])) return $map[$needle];
+        $decoded = self::lower(rawurldecode($needle));
+        return $map[$decoded] ?? null;
     }
 
     public static function aliases(string $value): array
     {
         $region = self::canonical($value);
-        return $region !== null ? self::REGIONS[$region]['aliases'] : [$value];
+        return $region !== null ? self::expand($region) : [$value];
     }
 
     public static function config(string $value): ?array
@@ -59,6 +59,32 @@ final class BTL_Region_Registry
         $a = self::canonical($left);
         $b = self::canonical($right);
         return $a !== null && $a === $b;
+    }
+
+    private static function lookup(): array
+    {
+        if (self::$lookup !== null) return self::$lookup;
+        $map = [];
+        foreach (self::REGIONS as $region => $config) {
+            foreach ($config['aliases'] as $alias) {
+                $map[self::lower($alias)] = $region;
+                $map[self::lower(rawurlencode($alias))] = $region;
+                $map[self::lower(sanitize_title($alias))] = $region;
+            }
+        }
+        return self::$lookup = $map;
+    }
+
+    private static function expand(string $region): array
+    {
+        if (isset(self::$expanded[$region])) return self::$expanded[$region];
+        $out = [];
+        foreach (self::REGIONS[$region]['aliases'] as $alias) {
+            $out[] = $alias;
+            $out[] = sanitize_title($alias);
+            $out[] = strtolower(rawurlencode($alias));
+        }
+        return self::$expanded[$region] = array_values(array_unique(array_filter($out)));
     }
 
     private static function lower(string $value): string

@@ -8,7 +8,6 @@ final class BTL_Pricing_Settings
     private const CURRENCIES = [
         'USD' => 'usd_manual_fallback_rate',
         'EUR' => 'eur_manual_fallback_rate',
-        'TRY' => 'try_manual_fallback_rate',
         'UAH' => 'uah_manual_fallback_rate',
     ];
 

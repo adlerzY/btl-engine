@@ -14,7 +14,6 @@ final class BTL_Navasan_Rate_Gateway implements BTL_Rate_Gateway
     private const ITEM_MAP = [
         'USD' => 'usd_sell',
         'EUR' => 'eur',
-        'TRY' => 'try',
         'UAH' => 'uah',
     ];
 
@@ -24,10 +23,6 @@ final class BTL_Navasan_Rate_Gateway implements BTL_Rate_Gateway
         return $result['healthy'] ? $result['rates'] : [];
     }
 
-    /**
-     * Real health test: transport, HTTP, JSON shape and every required rate.
-     * Credentials and response bodies are deliberately excluded from results/logs.
-     */
     public function test(): array
     {
         $key = defined('NAVASAN_API_KEY') ? trim((string) NAVASAN_API_KEY) : '';

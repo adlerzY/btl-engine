@@ -70,7 +70,6 @@ final class BTL_Scheduler
         $fields = [
             'usd_manual_fallback_rate' => 'USD',
             'eur_manual_fallback_rate' => 'EUR',
-            'try_manual_fallback_rate' => 'TRY',
             'uah_manual_fallback_rate' => 'UAH',
         ];
         $changed = [];
@@ -404,9 +403,9 @@ final class BTL_Scheduler
 
         $currencies = self::normalize_currencies($currencies);
         $regionValues = [];
-        foreach (BTL_Region_Registry::all() as $config) {
+        foreach (BTL_Region_Registry::all() as $region => $config) {
             if (!$currencies || in_array($config['currency'], $currencies, true)) {
-                $regionValues = array_merge($regionValues, $config['aliases']);
+                $regionValues = array_merge($regionValues, BTL_Region_Registry::aliases((string) $region));
             }
         }
         $regionValues = array_values(array_unique($regionValues));
