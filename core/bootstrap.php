@@ -1,10 +1,6 @@
 <?php
 defined('ABSPATH') || exit;
 
-/**
- * Admin GraphQL is exposed only to the Next.js Admin BFF.
- * A dedicated header keeps the public storefront GraphQL schema lean.
- */
 function btl_is_admin_graphql_request(): bool
 {
     if (!isset($_SERVER['HTTP_X_BTL_ADMIN_REQUEST']) || $_SERVER['HTTP_X_BTL_ADMIN_REQUEST'] !== '1') {
@@ -59,6 +55,7 @@ function btl_autoload_core_class(string $class): void
             'BTL_Admin_Products' => 'AdminProducts.php',
             'BTL_Secure_Vault' => 'SecureVault.php',
             'BTL_Secure_Fields' => 'SecureFields.php',
+            'BTL_Credential_Retention' => 'CredentialRetention.php',
             'BTL_Order_Security_Hooks' => 'OrderSecurityHooks.php',
             'BTL_Order_Fulfillment' => 'OrderFulfillment.php',
             'BTL_Notifications' => 'Notifications.php',
@@ -110,11 +107,6 @@ BTL_Migrations::boot();
 BTL_Otp::boot();
 BTL_Login_Throttle::boot();
 
-/**
- * Request-local WooCommerce order-item lookup cache.
- * Avoids loading the same order item repeatedly from separate GraphQL
- * resolvers during a single request without persisting mutable order objects.
- */
 function btl_get_order_item_cached(int $itemId)
 {
     static $cache = [];
@@ -123,9 +115,6 @@ function btl_get_order_item_cached(int $itemId)
     if (array_key_exists($itemId, $cache)) return $cache[$itemId];
     return $cache[$itemId] = WC_Order_Factory::get_order_item($itemId);
 }
-
-// Core hooks are registered with class callables instead of eagerly booting every class.
-// WordPress will invoke/autoload the class only when the corresponding event actually fires.
 
 add_filter('woocommerce_taxonomy_args_pa_region_shop', ['BTL_Region_Taxonomy', 'expose_to_graphql']);
 add_filter('register_taxonomy_args', ['BTL_Region_Taxonomy', 'expose_existing_taxonomy'], 10, 2);
@@ -147,7 +136,7 @@ add_action('acf/save_post', ['BTL_Invalidation', 'on_acf_save'], 25, 1);
 
 add_action('woocommerce_process_product_meta', ['BTL_Price_Engine', 'handle_product_update'], 99);
 add_action('woocommerce_save_product_variation', ['BTL_Price_Engine', 'handle_product_update'], 99);
-
+add_action('action_scheduler_begin_execution', ['BTL_Invalidation', 'reset_request_state']);
 add_action('btl_sync_exchange_rates', ['BTL_Rate_Sync', 'run']);
 add_action('btl_pricing_discount_boundary', ['BTL_Price_Engine', 'handle_discount_boundary'], 10, 2);
 add_action('update_option_btl_pricing_settings', ['BTL_Rate_Sync', 'maybe_reschedule'], 20, 2);
@@ -229,6 +218,8 @@ add_action('graphql_register_types', ['BTL_Password_Reset', 'register'], 10);
 // Admin GraphQL schema is exposed only to the Next Admin BFF. WP admin UI remains separate.
 add_action('btl_payment_reconcile', ['BTL_Payment_Gateway', 'run_reconcile'], 10, 4);
 add_action('btl_payment_complete', ['BTL_Payment_Gateway', 'run_complete'], 10, 2);
+add_action('btl_wipe_item_credentials', ['BTL_Credential_Retention', 'wipe'], 10, 2);
+add_action('btl_credential_sweep', ['BTL_Credential_Retention', 'sweep']);
 
 if (btl_is_admin_graphql_request()) {
     add_action('graphql_register_types', ['BTL_Admin_Permissions', 'register_graphql'], 11);

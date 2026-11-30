@@ -350,12 +350,12 @@ final class BTL_Revalidator
             }
         } finally {
             self::release_lock($token);
+            self::$flushScheduledThisRequest = false;
 
             if ($reschedule_in > 0) {
                 self::schedule_flush($reschedule_in, true);
             }
         }
-    }
 
     private static function claim_batch(string $token): array
     {

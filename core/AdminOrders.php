@@ -17,6 +17,12 @@ final class BTL_Admin_Orders
 
     public static function register(): void
     {
+        register_graphql_object_type('BtlAdminCredential', [
+            'fields' => [
+                'type' => ['type' => 'String'],
+                'value' => ['type' => 'String'],
+            ],
+        ]);
         if (!btl_is_admin_graphql_request()) return;
         register_graphql_object_type('BtlAdminOrderItem', [
             'fields' => [
@@ -28,6 +34,10 @@ final class BTL_Admin_Orders
                 'deliveryMethod' => ['type' => 'String'],
                 'deliveredQuantity' => ['type' => 'Int'],
                 'fulfillmentStatus' => ['type' => 'String'],
+                'credentialTypes' => ['type' => ['list_of' => 'String']],
+                'wipeAt' => ['type' => 'String'],
+                'credentialsWiped' => ['type' => 'Boolean'],
+                'customerMessage' => ['type' => 'String'],
             ],
         ]);
 
@@ -243,12 +253,24 @@ final class BTL_Admin_Orders
 
                 $previous = sanitize_key((string)$item->get_meta('_fulfillment_status')) ?: 'queued';
                 $rank = ['queued' => 0, 'logging_in' => 1, 'processing' => 2, 'completed' => 3];
-                if ($rank[$status] < ($rank[$previous] ?? 0)) {
+                if ($previous === 'completed' && $status !== 'completed') {
+                    if (BTL_Credential_Retention::state($item)['wiped']) {
+                        throw new GraphQL\Error\UserError('اطلاعات ورود حذف شده و بازگرداندن وضعیت ممکن نیست.');
+                    }
+                } elseif ($rank[$status] < ($rank[$previous] ?? 0)) {
                     throw new GraphQL\Error\UserError('بازگرداندن وضعیت تحویل به عقب مجاز نیست.');
+                }
+                if ($status === $previous) {
+                    return ['success' => true, 'status' => $status];
                 }
 
                 $item->update_meta_data('_fulfillment_status', $status);
+                BTL_Credential_Retention::apply($item, (int)$order->get_id(), $previous, $status);
                 $item->save();
+
+                if ($previous === 'completed' && $status !== 'completed' && $order->get_status() === 'completed') {
+                    $order->update_status('processing', 'بازگشت وضعیت تحویل آیتم توسط ادمین.');
+                }
                 BTL_Admin_Audit::record(get_current_user_id(), 'ORDER_FULFILLMENT', 'order_item', $itemId, 'success', ['order_id' => (int)$order->get_id(), 'from' => $previous, 'to' => $status]);
 
                 if ($status === 'completed' && $previous !== 'completed' && ! $item->get_meta('_btl_completion_notification_sent', true)) {
@@ -261,6 +283,102 @@ final class BTL_Admin_Orders
                 }
 
                 return ['success' => true, 'status' => $status];
+            },
+        ]);
+
+        register_graphql_mutation('adminRevealOrderCredentials', [
+            'inputFields' => [
+                'orderId' => ['type' => ['non_null' => 'Int']],
+                'itemId' => ['type' => ['non_null' => 'Int']],
+            ],
+            'outputFields' => [
+                'credentials' => ['type' => ['list_of' => 'BtlAdminCredential']],
+            ],
+            'mutateAndGetPayload' => static function (array $input): array {
+                self::assertPermission('orders.fulfill');
+                $orderId = (int)$input['orderId'];
+                $itemId = (int)$input['itemId'];
+                $order = wc_get_order($orderId);
+                $item = $order ? $order->get_item($itemId) : false;
+                if (!$order || !$item instanceof WC_Order_Item_Product) {
+                    throw new GraphQL\Error\UserError('آیتم سفارش یافت نشد.');
+                }
+                if (!in_array(sanitize_key((string)$item->get_meta('روش تحویل')), ['direct', 'gift'], true)) {
+                    throw new GraphQL\Error\UserError('این آیتم اطلاعات ورود ندارد.');
+                }
+                if (!$order->is_paid()) {
+                    throw new GraphQL\Error\UserError('سفارش هنوز پرداخت نشده است.');
+                }
+
+                $retention = BTL_Credential_Retention::state($item);
+                if ($retention['expired']) {
+                    BTL_Credential_Retention::wipe($orderId, $itemId, $item);
+                    $retention = BTL_Credential_Retention::state($item);
+                }
+                if ($retention['wiped']) {
+                    throw new GraphQL\Error\UserError('اطلاعات ورود این آیتم حذف شده است.');
+                }
+
+                $values = BTL_Secure_Fields::revealCredentialsForStaff($orderId, $itemId, get_current_user_id());
+                $credentials = [];
+                foreach (['email', 'password', 'battletag'] as $type) {
+                    if (isset($values[$type])) {
+                        $credentials[] = ['type' => $type, 'value' => $values[$type]];
+                    }
+                }
+
+                BTL_Admin_Audit::record(get_current_user_id(), 'ORDER_CREDENTIALS_REVEAL', 'order_item', $itemId, 'success', [
+                    'order_id' => $orderId,
+                    'fields' => array_keys($values),
+                ]);
+
+                return ['credentials' => $credentials];
+            },
+        ]);
+
+        register_graphql_mutation('adminSetOrderItemMessage', [
+            'inputFields' => [
+                'orderId' => ['type' => ['non_null' => 'Int']],
+                'itemId' => ['type' => ['non_null' => 'Int']],
+                'message' => ['type' => 'String'],
+            ],
+            'outputFields' => ['success' => ['type' => 'Boolean']],
+            'mutateAndGetPayload' => static function (array $input): array {
+                self::assertPermission('orders.fulfill');
+                $order = wc_get_order((int)$input['orderId']);
+                $item = $order ? $order->get_item((int)$input['itemId']) : false;
+                if (!$order || !$item instanceof WC_Order_Item_Product) {
+                    throw new GraphQL\Error\UserError('آیتم سفارش یافت نشد.');
+                }
+                if (!in_array(sanitize_key((string)$item->get_meta('روش تحویل')), ['direct', 'gift'], true)) {
+                    throw new GraphQL\Error\UserError('این آیتم پیام‌پذیر نیست.');
+                }
+
+                $message = trim(sanitize_textarea_field((string)($input['message'] ?? '')));
+                if (mb_strlen($message) > 500) {
+                    throw new GraphQL\Error\UserError('متن پیام بیش از حد مجاز است.');
+                }
+
+                if ($message === '') {
+                    $item->delete_meta_data(BTL_Credential_Retention::META_CUSTOMER_MESSAGE);
+                } else {
+                    $item->update_meta_data(BTL_Credential_Retention::META_CUSTOMER_MESSAGE, $message);
+                }
+                $item->save_meta_data();
+
+                $customerId = (int)$order->get_customer_id();
+                if ($message !== '' && $customerId) {
+                    BTL_Notifications::push(
+                        $customerId,
+                        'پیام جدید درباره سفارش شما',
+                        sprintf('برای سفارش #%s پیامی از پشتیبانی ثبت شد. از بخش سفارش‌ها ببینید و در صورت نیاز تیکت ثبت کنید.', $order->get_order_number()),
+                        '/my-account/orders',
+                        'order'
+                    );
+                }
+
+                BTL_Admin_Audit::record(get_current_user_id(), 'ORDER_ITEM_MESSAGE', 'order_item', (int)$item->get_id(), 'success', ['order_id' => (int)$order->get_id()]);
+                return ['success' => true];
             },
         ]);
     }
@@ -301,6 +419,7 @@ final class BTL_Admin_Orders
         $anyProgress = false;
         $customerId = (int)$order->get_customer_id();
         $cdkeyCounts ??= BTL_Secure_Fields::countsByOrder((int)$order->get_id(), 'cdkey');
+        $credentialTypes = $detail ? BTL_Secure_Fields::credentialTypesByOrder((int)$order->get_id()) : [];
 
         foreach ($order->get_items('line_item') as $itemId => $item) {
             if (!$item instanceof WC_Order_Item_Product) {
@@ -328,6 +447,14 @@ final class BTL_Admin_Orders
                 $anyProgress = true;
             }
 
+            $retention = BTL_Credential_Retention::state($item);
+            if ($detail && $retention['expired']) {
+                BTL_Credential_Retention::wipe((int)$order->get_id(), (int)$itemId, $item);
+                $retention = BTL_Credential_Retention::state($item);
+                unset($credentialTypes[(int)$itemId]);
+            }
+            $customerMessage = trim((string)$item->get_meta(BTL_Credential_Retention::META_CUSTOMER_MESSAGE));
+
             $items[] = [
                 'databaseId' => (int)$itemId,
                 'productId' => (int)$item->get_product_id(),
@@ -337,6 +464,10 @@ final class BTL_Admin_Orders
                 'deliveryMethod' => $delivery ?: 'unknown',
                 'deliveredQuantity' => $delivered,
                 'fulfillmentStatus' => $status,
+                'credentialTypes' => $detail && $delivery !== 'code' ? array_values($credentialTypes[(int)$itemId] ?? []) : [],
+                'wipeAt' => $retention['wipeAt'],
+                'credentialsWiped' => $retention['wiped'],
+                'customerMessage' => $customerMessage !== '' ? $customerMessage : null,
             ];
         }
 

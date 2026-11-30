@@ -162,6 +162,9 @@ final class BTL_Price_Engine
                     'btl'
                 );
             }
+                if (class_exists('BTL_GraphQL')) {
+                    BTL_GraphQL::invalidate_archive_pricing($product_id);
+                }
 
             if (
                 $changed &&

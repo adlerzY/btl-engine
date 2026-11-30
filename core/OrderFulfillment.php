@@ -134,7 +134,11 @@ final class BTL_Order_Fulfillment
 
         $previousStatus = $item->get_meta('_fulfillment_status') ?: 'queued';
         $rank = ['queued'=>0, 'logging_in'=>1, 'processing'=>2, 'completed'=>3];
-        if ($rank[$status] < $rank[$previousStatus]) {
+        if ($previousStatus === 'completed' && $status !== 'completed') {
+            if (BTL_Credential_Retention::state($item)['wiped']) {
+                wp_send_json_error('اطلاعات ورود حذف شده و بازگرداندن وضعیت ممکن نیست.', 409);
+            }
+        } elseif ($rank[$status] < $rank[$previousStatus]) {
             wp_send_json_error('بازگرداندن وضعیت تحویل به عقب مجاز نیست.', 409);
         }
         if ($status === $previousStatus) {
@@ -142,11 +146,14 @@ final class BTL_Order_Fulfillment
         }
 
         $item->update_meta_data('_fulfillment_status', $status);
+        BTL_Credential_Retention::apply($item, $orderId, $previousStatus, $status);
         $item->save();
 
+        if ($previousStatus === 'completed' && $status !== 'completed' && $order->get_status() === 'completed') {
+            $order->update_status('processing', 'بازگشت وضعیت تحویل آیتم توسط ادمین.');
+        }
+
         if ($status === 'completed' && $previousStatus !== 'completed') {
-            // Concurrent/replayed admin requests must not emit duplicate
-            // fulfillment notifications for the same item.
             if (!add_metadata('order_item', $itemId, '_btl_completion_notification_sent', 'yes', true)) {
                 wp_send_json_success(['status' => $status]);
             }

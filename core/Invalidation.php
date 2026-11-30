@@ -20,6 +20,7 @@ final class BTL_Invalidation
 
     private static array $pendingChanges = [];
     private static array $acfChanges = [];
+    private static array $featuredToggled = [];
 
     private static array $deferred = [];
     private static bool $suspended = false;
@@ -133,7 +134,7 @@ final class BTL_Invalidation
             $tags[] = BTL_Helpers::slugTag('category', $catSlug);
         }
 
-        if (self::isFeatured($productId)) {
+        if (self::isFeatured($productId) || !empty(self::$featuredToggled[$productId])) {
             $tags[] = 'home-featured';
         }
 
@@ -176,6 +177,14 @@ final class BTL_Invalidation
     {
         return self::$suspended;
     }
+        public static function reset_request_state(): void
+    {
+        self::$emittedTags = [];
+        self::$coveredParts = [];
+        self::$pendingChanges = [];
+        self::$acfChanges = [];
+        self::$featuredToggled = [];
+    }
 
     public static function suspend(): void
     {
@@ -206,8 +215,13 @@ final class BTL_Invalidation
         $id = (int) $product->get_id();
 
         if ($id) {
-            self::$pendingChanges[$id] = array_keys($product->get_changes());
+            $changes = array_keys($product->get_changes());
+            self::$pendingChanges[$id] = $changes;
+            if (in_array('featured', $changes, true)) {
+                self::$featuredToggled[$id] = true;
+            }
         }
+        
     }
 
     public static function on_product_saved($product): void
@@ -359,6 +373,7 @@ final class BTL_Invalidation
         }
 
         if ($taxonomy === 'product_cat' && $post->post_type === 'product') {
+            unset(self::$coveredParts[(int) $objectId][self::SCOPE_CONTENT]);
             self::queueProduct((int) $objectId, self::SCOPE_CONTENT);
             return;
         }

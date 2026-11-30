@@ -270,3 +270,65 @@ final class BTL_Secure_Fields
         return $deleted;
     }
 }
+    public static function wipeCredentialsByItem(int $orderId, int $itemId): int
+    {
+        global $wpdb;
+        $placeholders = implode(',', array_fill(0, count(self::CREDENTIAL_TYPES), '%s'));
+        $deleted = (int) $wpdb->query($wpdb->prepare(
+            "DELETE FROM " . self::table() . " WHERE order_id=%d AND item_id=%d AND field_type IN ({$placeholders})",
+            array_merge([$orderId, $itemId], self::CREDENTIAL_TYPES)
+        ));
+        foreach (self::CREDENTIAL_TYPES as $fieldType) {
+            self::invalidateCountCache($orderId, $fieldType);
+        }
+        return $deleted;
+    }
+
+    public static function credentialTypesByOrder(int $orderId): array
+    {
+        global $wpdb;
+        $placeholders = implode(',', array_fill(0, count(self::CREDENTIAL_TYPES), '%s'));
+        $rows = $wpdb->get_results($wpdb->prepare(
+            "SELECT DISTINCT item_id, field_type FROM " . self::table() . " WHERE order_id=%d AND status=%s AND field_type IN ({$placeholders})",
+            array_merge([$orderId, self::ACTIVE_STATUS], self::CREDENTIAL_TYPES)
+        ));
+
+        $map = [];
+        foreach ($rows ?: [] as $row) {
+            $map[(int) $row->item_id][] = (string) $row->field_type;
+        }
+        return $map;
+    }
+
+    public static function revealCredentialsForStaff(int $orderId, int $itemId, int $staffUserId): array
+    {
+        global $wpdb;
+        $table = self::table();
+        $placeholders = implode(',', array_fill(0, count(self::CREDENTIAL_TYPES), '%s'));
+        $rows = $wpdb->get_results($wpdb->prepare(
+            "SELECT id, field_type, ciphertext FROM {$table} WHERE order_id=%d AND item_id=%d AND status=%s AND field_type IN ({$placeholders}) ORDER BY id ASC",
+            array_merge([$orderId, $itemId, self::ACTIVE_STATUS], self::CREDENTIAL_TYPES)
+        ));
+
+        $values = [];
+        $ids = [];
+        foreach ($rows ?: [] as $row) {
+            $plain = BTL_Secure_Vault::decrypt((string) $row->ciphertext);
+            if ($plain === null) {
+                BTL_Helpers::logger("SecureFields: credential decrypt failed for row {$row->id}");
+                continue;
+            }
+            $values[(string) $row->field_type] = $plain;
+            $ids[] = (int) $row->id;
+        }
+
+        if ($ids) {
+            $idPlaceholders = implode(',', array_fill(0, count($ids), '%d'));
+            $wpdb->query($wpdb->prepare(
+                "UPDATE {$table} SET revealed_at=%s, revealed_by=%d WHERE id IN ({$idPlaceholders})",
+                array_merge([current_time('mysql', true), $staffUserId], $ids)
+            ));
+        }
+
+        return $values;
+    }

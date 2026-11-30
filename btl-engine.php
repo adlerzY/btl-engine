@@ -48,6 +48,8 @@ register_deactivation_hook(__FILE__, function () {
         'btl_sms_send_payment',
         'btl_sms_send_new_ticket',
         'btl_sms_send_ticket_reply',
+        'btl_wipe_item_credentials',
+        'btl_credential_sweep',
     ];
     if (function_exists('as_unschedule_all_actions')) {
         foreach ($hooks as $hook) {

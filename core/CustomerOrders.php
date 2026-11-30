@@ -116,6 +116,7 @@ final class BTL_Customer_Orders
             'btlProductId' => ['type' => 'Int'],
             'btlVariationId' => ['type' => 'Int'],
             'btlUnitPrice' => ['type' => 'Float'],
+            'customerMessage' => ['type' => 'String'],
             'product' => ['type' => 'BtlMyOrderProductEdge'],
             'metaData' => ['type' => ['list_of' => 'BtlMyOrderMeta']],
         ]]);
@@ -277,7 +278,7 @@ final class BTL_Customer_Orders
         if ($variationId > 0) {
             if (!$product instanceof WC_Product_Variation || (int)$product->get_parent_id() !== $productId) throw new GraphQL\Error\UserError('تنوع انتخاب‌شده متعلق به این محصول نیست.');
             if (get_post_status($variationId) !== 'publish' || !$product->is_purchasable()) throw new GraphQL\Error\UserError('تنوع انتخاب‌شده برای خرید در دسترس نیست.');
-        } elseif ($product->is_type('variation')) throw new GraphQL\Error\UserError('تنوع محصول نامعتبر است.');
+        } elseif ($product->is_type('variation') || $product->is_type('variable')) throw new GraphQL\Error\UserError('تنوع محصول نامعتبر است.');
         if (get_post_status($variationId ? $product->get_parent_id() : $productId) !== 'publish') throw new GraphQL\Error\UserError('محصول انتخاب‌شده منتشر نشده است.');
 
         $delivery = ''; $region = ''; $credentials = []; $publicMeta = [];
@@ -731,6 +732,9 @@ final class BTL_Customer_Orders
                     $metaData[] = ['key' => $key, 'value' => (string)$value];
                 }
             }
+                $message = in_array($delivery, ['direct', 'gift'], true)
+                ? trim((string)$item->get_meta(BTL_Credential_Retention::META_CUSTOMER_MESSAGE))
+                : '';
 
             $items[] = [
                 'id' => 'item_' . (int)$itemId,
@@ -742,6 +746,7 @@ final class BTL_Customer_Orders
                 'btlProductId' => (int)$item->get_product_id(),
                 'btlVariationId' => (int)$item->get_variation_id(),
                 'btlUnitPrice' => round((float)$item->get_total() / $quantity, 2),
+                'customerMessage' => $message !== '' ? $message : null,
                 'product' => ['node' => ['databaseId' => (int)$item->get_product_id(), 'name' => $item->get_name()]],
                 'metaData' => $metaData,
             ];
