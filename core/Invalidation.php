@@ -10,18 +10,12 @@ final class BTL_Invalidation
     private const LATEST_GRID_SIZE = 10;
     private const LATEST_CUTOFF_KEY = 'home_latest_cutoff';
 
-
-
     private static array $emittedTags = [];
-
     private static array $coveredParts = [];
-
     private static array $pinnedScopes = [];
-
     private static array $pendingChanges = [];
     private static array $acfChanges = [];
     private static array $featuredToggled = [];
-
     private static array $deferred = [];
     private static bool $suspended = false;
 
@@ -93,7 +87,6 @@ final class BTL_Invalidation
         }
     }
 
-
     public static function tagsForProduct(int $productId, string $scope = self::SCOPE_ALL): array
     {
         $post = get_post($productId);
@@ -117,31 +110,33 @@ final class BTL_Invalidation
             $tags[] = 'seo-sitemap';
         }
 
-    if ($scope === self::SCOPE_PRICING) {
-        foreach (self::productCategorySlugs($productId) as $catSlug) {
-            $tags[] = BTL_Helpers::slugTag('category-pricing', $catSlug);
-        }
+        if ($scope === self::SCOPE_PRICING) {
+            foreach (self::productCategorySlugs($productId) as $catSlug) {
+                $tags[] = BTL_Helpers::slugTag('category-pricing', $catSlug);
+            }
 
-        if (self::isFeatured($productId)) {
-            $tags[] = 'home-featured-pricing';
-        }
+            if (self::isFeatured($productId)) {
+                $tags[] = 'home-featured-pricing';
+            }
 
-        if (self::isInLatestWindow($post)) {
+            // The homepage's latest-products query is region-filtered. A product can
+            // be outside the global latest-10 window and still appear in a region's
+            // latest-10 results, so invalidate this list for every pricing change.
             $tags[] = 'home-latest-pricing';
-        }
-    } else {
-        foreach (self::productCategorySlugs($productId) as $catSlug) {
-            $tags[] = BTL_Helpers::slugTag('category', $catSlug);
+        } else {
+            foreach (self::productCategorySlugs($productId) as $catSlug) {
+                $tags[] = BTL_Helpers::slugTag('category', $catSlug);
+            }
+
+            if (self::isFeatured($productId) || !empty(self::$featuredToggled[$productId])) {
+                $tags[] = 'home-featured';
+            }
+
+            if (self::isInLatestWindow($post)) {
+                $tags[] = 'home-latest';
+            }
         }
 
-        if (self::isFeatured($productId) || !empty(self::$featuredToggled[$productId])) {
-            $tags[] = 'home-featured';
-        }
-
-        if (self::isInLatestWindow($post)) {
-            $tags[] = 'home-latest';
-        }
-    }
         return array_values(array_unique($tags));
     }
 
@@ -160,7 +155,6 @@ final class BTL_Invalidation
         }
     }
 
-
     public static function pin_scope(int $productId, string $scope): void
     {
         if ($productId > 0) {
@@ -177,7 +171,8 @@ final class BTL_Invalidation
     {
         return self::$suspended;
     }
-        public static function reset_request_state(): void
+
+    public static function reset_request_state(): void
     {
         self::$emittedTags = [];
         self::$coveredParts = [];
@@ -201,7 +196,6 @@ final class BTL_Invalidation
         return $ids;
     }
 
-
     public static function capture_changes($product): void
     {
         if (!$product instanceof WC_Product) {
@@ -221,7 +215,6 @@ final class BTL_Invalidation
                 self::$featuredToggled[$id] = true;
             }
         }
-        
     }
 
     public static function on_product_saved($product): void
