@@ -190,8 +190,10 @@ final class BTL_Scheduler
             'token' => $token,
             'expires_at' => time() + self::LOCK_TTL,
             'touched' => time(),
+            'started' => time(),
             'offset' => 0,
             'resumes' => 0,
+            'skipped' => 0,
             'resume_offset' => -1,
         ]);
 
@@ -293,10 +295,14 @@ final class BTL_Scheduler
             return;
         }
 
-        $changed = self::process_chunk($chunk, $currencies);
+        $chunk_errors = 0;
+        $changed = self::process_chunk($chunk, $currencies, $chunk_errors);
 
         if ($changed > 0) {
             self::bump_changed($token, $changed);
+        }
+        if ($chunk_errors > 0) {
+            self::bump_errors($token, $chunk_errors);
         }
 
         $next_offset = $offset + count($chunk);
@@ -314,8 +320,12 @@ final class BTL_Scheduler
     /**
      * @return int Number of products whose price data actually changed.
      */
-    public static function process_chunk(array $products, ?array $currencies = null): int
+    public static function process_chunk(array $products, ?array $currencies = null, ?int &$errorCount = null): int
     {
+        if ($errorCount !== null) {
+            $errorCount = 0;
+        }
+
         $products = array_values(array_filter(array_map('intval', $products)));
         if (!$products) {
             return 0;
@@ -335,6 +345,9 @@ final class BTL_Scheduler
                         $changed_ids[$product_id] = true;
                     }
                 } catch (Throwable $e) {
+                    if ($errorCount !== null) {
+                        $errorCount++;
+                    }
                     BTL_Helpers::logger(sprintf(
                         'Scheduler: product %d failed: %s',
                         $product_id,
@@ -497,6 +510,7 @@ final class BTL_Scheduler
             'per_row' => self::IDS_PER_ROW,
             'currencies' => $currencies,
             'changed' => 0,
+            'errors' => 0,
         ], '', 'no');
     }
 
@@ -558,10 +572,35 @@ final class BTL_Scheduler
         }
     }
 
+    private static function bump_errors(string $token, int $count): void
+    {
+        if ($count <= 0) {
+            return;
+        }
+
+        $key = self::state_key($token);
+        for ($attempt = 0; $attempt < 5; $attempt++) {
+            $state = get_option($key, null);
+            if (!is_array($state)) {
+                return;
+            }
+
+            $next = $state;
+            $next['errors'] = (int) ($state['errors'] ?? 0) + $count;
+            if (self::compare_and_swap_option($key, $state, $next)) {
+                return;
+            }
+        }
+    }
+
     private static function claim_step(string $token, int $offset): bool
     {
         $lock = self::read_lock();
         if ($lock === null || ($lock['token'] ?? '') !== $token) {
+            return false;
+        }
+
+        if ($offset < (int) ($lock['offset'] ?? 0)) {
             return false;
         }
 
@@ -698,7 +737,6 @@ final class BTL_Scheduler
 
         $lock = self::read_lock();
 
-        // The batch either finished (lock deleted) or a newer batch owns the lock.
         if ($lock === null || ($lock['token'] ?? '') !== $token) {
             return;
         }
@@ -706,25 +744,19 @@ final class BTL_Scheduler
         $touched = (int) ($lock['touched'] ?? 0);
         $resume_from = max(0, (int) ($lock['offset'] ?? 0));
 
-        // Still making progress: check again later.
         if ($touched > 0 && (time() - $touched) < self::WATCHDOG_IDLE) {
             self::arm_watchdog($token);
             return;
         }
 
         if (!empty($lock['step_running']) && (int) ($lock['step_lease'] ?? 0) > time()) {
-            // The worker still owns its step lease; do not start a duplicate window.
             self::arm_watchdog($token);
             return;
         }
 
         if (
             function_exists('as_has_scheduled_action') &&
-            as_has_scheduled_action(
-                'btl_batch_step',
-                ['token' => $token, 'offset' => $resume_from],
-                self::GROUP
-            )
+            as_has_scheduled_action('btl_batch_step', ['token' => $token, 'offset' => $resume_from], self::GROUP)
         ) {
             self::arm_watchdog($token);
             return;
@@ -734,30 +766,16 @@ final class BTL_Scheduler
         $lock_before = $lock;
 
         if ($resumes >= self::MAX_RESUMES) {
-            BTL_Helpers::logger(sprintf(
-                'Scheduler: abandoning batch %s after %d resume attempts (last offset %d).',
-                $token,
-                $resumes,
-                $resume_from
-            ));
-
-            self::finalize($token);
+            BTL_Helpers::logger(sprintf('Scheduler: abandoning batch %s after %d resume attempts (last offset %d).', $token, $resumes, $resume_from));
+            self::finalize($token, true);
             return;
         }
 
-        // The same offset died twice: skip that window so one poison product cannot
-        // block the rest of the catalog, and say so loudly in the log.
         if ((int) ($lock['resume_offset'] ?? -1) === $resume_from) {
             $skip_to = $resume_from + self::get_batch_size();
-
-            BTL_Helpers::logger(sprintf(
-                'Scheduler: batch %s stalled twice at offset %d — skipping to %d.',
-                $token,
-                $resume_from,
-                $skip_to
-            ));
-
+            BTL_Helpers::logger(sprintf('Scheduler: batch %s stalled twice at offset %d — skipping to %d.', $token, $resume_from, $skip_to));
             $resume_from = $skip_to;
+            $lock['skipped'] = (int) ($lock['skipped'] ?? 0) + 1;
         }
 
         $lock['expires_at'] = time() + self::LOCK_TTL;
@@ -766,21 +784,17 @@ final class BTL_Scheduler
         $lock['resumes'] = $resumes + 1;
         $lock['resume_offset'] = $resume_from;
 
-        if (!self::replace_lock_if_owned($token, $lock_before ?? [], $lock)) {
+        if (!self::replace_lock_if_owned($token, $lock_before, $lock)) {
             return;
         }
 
-        BTL_Helpers::logger(sprintf(
-            'Scheduler: watchdog resuming stalled batch %s at offset %d.',
-            $token,
-            $resume_from
-        ));
+        BTL_Helpers::logger(sprintf('Scheduler: watchdog resuming stalled batch %s at offset %d.', $token, $resume_from));
 
         self::arm_watchdog($token);
         self::queue_step($token, $resume_from);
     }
 
-    private static function finalize(string $token): void
+    private static function finalize(string $token, bool $abandoned = false): void
     {
         $lock = self::read_lock();
         if ($lock === null || ($lock['token'] ?? '') !== $token) {
@@ -789,10 +803,25 @@ final class BTL_Scheduler
 
         $state = self::read_state($token);
         $changed = $state !== null ? (int) ($state['changed'] ?? 0) : 0;
+        $errors = $state !== null ? (int) ($state['errors'] ?? 0) : 0;
+        $total = $state !== null ? (int) ($state['count'] ?? 0) : 0;
+        $skipped = (int) ($lock['skipped'] ?? 0);
+        $started = (int) ($lock['started'] ?? 0);
 
         self::cleanup_storage($token);
         self::delete_lock_if_owned($token);
         self::clear_watchdog($token);
+
+        update_option('btl_pricing_last_batch', [
+            'finished_at' => time(),
+            'started_at' => $started,
+            'duration' => $started > 0 ? time() - $started : 0,
+            'total' => $total,
+            'changed' => $changed,
+            'errors' => $errors,
+            'skipped' => $skipped,
+            'incomplete' => $abandoned || $skipped > 0 || $errors > 0,
+        ], false);
 
         if ($changed > 0 && function_exists('btl_queue_revalidation')) {
             btl_queue_revalidation(['products-pricing']);
@@ -802,6 +831,99 @@ final class BTL_Scheduler
         if ($pending !== null) {
             self::schedule($pending['currencies'] ?? []);
         }
+    }
+
+    public static function status(): array
+    {
+        $now = time();
+        $last = get_option('btl_pricing_last_batch', []);
+
+        $out = [
+            'state' => 'idle',
+            'total' => 0,
+            'offset' => 0,
+            'percent' => 0,
+            'elapsed' => 0,
+            'eta' => null,
+            'idle' => 0,
+            'changed' => 0,
+            'errors' => 0,
+            'resumes' => 0,
+            'skipped' => 0,
+            'pending' => self::read_pending_request() !== null,
+            'cronDisabled' => defined('DISABLE_WP_CRON') && DISABLE_WP_CRON,
+            'last' => is_array($last) ? $last : [],
+            'revalidation' => class_exists('BTL_Revalidator') ? BTL_Revalidator::stats() : [],
+        ];
+
+        $lock = self::read_lock();
+        if ($lock === null || empty($lock['token'])) {
+            return $out;
+        }
+
+        $state = self::read_state((string) $lock['token']);
+        $total = (int) ($state['count'] ?? 0);
+        $offset = min($total, max(0, (int) ($lock['offset'] ?? 0)));
+        $started = (int) ($lock['started'] ?? 0);
+        $elapsed = $started > 0 ? max(0, $now - $started) : 0;
+
+        $out['state'] = self::lock_is_active($lock) ? 'running' : 'stale';
+        $out['total'] = $total;
+        $out['offset'] = $offset;
+        $out['percent'] = $total > 0 ? (int) floor(($offset / $total) * 100) : 0;
+        $out['elapsed'] = $elapsed;
+        $out['eta'] = ($offset > 0 && $elapsed > 0 && $total > $offset)
+            ? (int) ceil(($elapsed / $offset) * ($total - $offset))
+            : null;
+        $out['idle'] = max(0, $now - (int) ($lock['touched'] ?? $now));
+        $out['changed'] = (int) ($state['changed'] ?? 0);
+        $out['errors'] = (int) ($state['errors'] ?? 0);
+        $out['resumes'] = (int) ($lock['resumes'] ?? 0);
+        $out['skipped'] = (int) ($lock['skipped'] ?? 0);
+
+        return $out;
+    }
+
+    public static function drive(int $seconds = 12): array
+    {
+        $deadline = microtime(true) + max(1, $seconds);
+        $last = -1;
+        $recovered = false;
+
+        while (microtime(true) < $deadline) {
+            $lock = self::read_lock();
+
+            if ($lock === null || empty($lock['token'])) {
+                break;
+            }
+
+            if (!self::lock_is_active($lock)) {
+                if ($recovered) {
+                    break;
+                }
+                $recovered = true;
+                self::schedule([]);
+                $last = -1;
+                continue;
+            }
+
+            $offset = (int) ($lock['offset'] ?? 0);
+            if ($offset === $last) {
+                break;
+            }
+
+            $last = $offset;
+            self::process_step((string) $lock['token'], $offset);
+        }
+
+        if (self::read_lock() === null && class_exists('BTL_Revalidator')) {
+            $stats = BTL_Revalidator::stats();
+            if (!empty($stats['configured']) && (int) ($stats['pending'] ?? 0) > 0) {
+                BTL_Revalidator::flush();
+            }
+        }
+
+        return self::status();
     }
 
     private static function normalize_currencies(array $currencies): array

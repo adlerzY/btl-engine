@@ -26,6 +26,54 @@ final class BTL_Revalidator
         add_action('btl_revalidate_flush', [self::class, 'flush'], 10);
     }
 
+    public static function stats(): array
+    {
+        $out = [
+            'pending' => 0,
+            'claimed' => 0,
+            'failed' => 0,
+            'oldest' => 0,
+            'configured' => self::is_configured(),
+        ];
+
+        global $wpdb;
+        $table = self::table();
+        $exists = $wpdb->get_var($wpdb->prepare(
+            'SHOW TABLES LIKE %s',
+            $wpdb->esc_like($table)
+        ));
+
+        if ($exists !== $table) {
+            $fallback = get_option(self::FALLBACK_OPTION, []);
+            $legacy = get_transient(self::LEGACY_CACHE_KEY);
+            $failed = get_option(self::FAILED_OPTION, []);
+
+            $pendingTags = array_merge(
+                is_array($fallback) ? self::normalize_tags($fallback) : [],
+                is_array($legacy) ? self::normalize_tags($legacy) : []
+            );
+            $out['pending'] = count(array_unique($pendingTags));
+            $out['failed'] = is_array($failed) ? count(self::normalize_tags($failed)) : 0;
+            return $out;
+        }
+
+        self::$tableReady = true;
+        $rows = $wpdb->get_results("SELECT state, COUNT(*) AS c, MIN(created_at) AS o FROM {$table} GROUP BY state");
+
+        foreach ($rows ?: [] as $row) {
+            $state = (string) $row->state;
+            if (array_key_exists($state, $out)) {
+                $out[$state] = (int) $row->c;
+            }
+            $oldest = (int) $row->o;
+            if ($oldest > 0 && ($out['oldest'] === 0 || $oldest < $out['oldest'])) {
+                $out['oldest'] = $oldest;
+            }
+        }
+
+        return $out;
+    }
+
     public static function queue(array $tags): void
     {
         if (!self::enqueue($tags)) {
@@ -356,6 +404,7 @@ final class BTL_Revalidator
                 self::schedule_flush($reschedule_in, true);
             }
         }
+    }
 
     private static function claim_batch(string $token): array
     {
@@ -426,12 +475,8 @@ final class BTL_Revalidator
         ));
     }
 
-    private static function release_claimed(
-        string $token,
-        int $delay,
-        bool $countAttempt,
-        array $failedTags = []
-    ): void {
+    private static function release_claimed(string $token, int $delay, bool $countAttempt, array $failedTags = []): void
+    {
         global $wpdb;
         $now = time();
         $table = self::table();
@@ -450,15 +495,16 @@ final class BTL_Revalidator
         }
 
         $failedTags = self::normalize_tags($failedTags);
+
         if (!$failedTags) {
-            // No structured failed list means the entire request failed.
             $wpdb->query($wpdb->prepare(
                 "UPDATE {$table}
                     SET state=IF(attempts+1 >= %d, 'failed', 'pending'),
-                        attempts=attempts+1,
-                        claim_token=NULL, lease_until=0,
-                        available_at=IF(attempts+1 >= %d, %d, %d), updated_at=%d
+                        available_at=IF(attempts+1 >= %d, %d, %d),
+                        claim_token=NULL, lease_until=0, updated_at=%d,
+                        attempts=attempts+1
                   WHERE state='claimed' AND claim_token=%s",
+                self::MAX_RETRIES,
                 self::MAX_RETRIES,
                 $now + HOUR_IN_SECONDS,
                 $now + max(1, $delay),
@@ -469,28 +515,28 @@ final class BTL_Revalidator
         }
 
         $placeholders = implode(',', array_fill(0, count($failedTags), '%s'));
-        $args = array_merge([$token], $failedTags);
+
         $wpdb->query($wpdb->prepare(
             "DELETE FROM {$table}
               WHERE state='claimed' AND claim_token=%s AND tag NOT IN ({$placeholders})",
-            $args
+            array_merge([$token], $failedTags)
         ));
 
-        $args = array_merge([
-            self::MAX_RETRIES,
-            $now + HOUR_IN_SECONDS,
-            $now + max(1, $delay),
-            $now,
-            $token,
-        ], $failedTags);
         $wpdb->query($wpdb->prepare(
             "UPDATE {$table}
                 SET state=IF(attempts+1 >= %d, 'failed', 'pending'),
-                    attempts=attempts+1,
-                    claim_token=NULL, lease_until=0,
-                    available_at=IF(attempts+1 >= %d, %d, %d), updated_at=%d
+                    available_at=IF(attempts+1 >= %d, %d, %d),
+                    claim_token=NULL, lease_until=0, updated_at=%d,
+                    attempts=attempts+1
               WHERE state='claimed' AND claim_token=%s AND tag IN ({$placeholders})",
-            $args
+            array_merge([
+                self::MAX_RETRIES,
+                self::MAX_RETRIES,
+                $now + HOUR_IN_SECONDS,
+                $now + max(1, $delay),
+                $now,
+                $token,
+            ], $failedTags)
         ));
     }
 

@@ -192,6 +192,7 @@ final class BTL_Price_Engine
             }
         }
     }
+
     private static function normalize_currencies(?array $currencies): ?array
     {
         if ($currencies === null) {
@@ -491,7 +492,7 @@ final class BTL_Price_Engine
         }
         $future = array_values(array_filter($ends, static fn(int $value): bool => $value > time()));
         if (!$future) return;
-        $at = min($future);
+        $at = min($future) + 1;
 
         as_schedule_single_action(
             $at,
@@ -510,6 +511,9 @@ final class BTL_Price_Engine
         }
 
         $at = BTL_Pricing_Settings::nextGlobalDiscountEnd();
+        if ($at !== null) {
+            $at += 1;
+        }
         if ($at === null) return;
 
         as_schedule_single_action(

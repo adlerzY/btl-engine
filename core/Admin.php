@@ -9,6 +9,8 @@ final class BTL_Admin
         add_action('admin_menu', [self::class, 'registerSettingsPage']);
         add_action('admin_post_btl_save_pricing_settings', [self::class, 'saveSettings']);
         add_action('admin_post_btl_test_rate_api', [self::class, 'testRateApi']);
+        add_action('wp_ajax_btl_pricing_drive', [self::class, 'ajaxDrive']);
+        add_action('wp_ajax_btl_pricing_start', [self::class, 'ajaxStart']);
         add_action(
             'woocommerce_variation_options_pricing',
             [self::class, 'fields'],
@@ -273,18 +275,50 @@ final class BTL_Admin
         );
     }
 
+    private static function ajaxGuard(): void
+    {
+        if (!current_user_can('manage_woocommerce')) {
+            wp_send_json_error('forbidden', 403);
+        }
+        check_ajax_referer('btl_pricing_status', 'nonce');
+    }
+
+    public static function ajaxDrive(): void
+    {
+        self::ajaxGuard();
+        wp_send_json_success(BTL_Scheduler::drive(12));
+    }
+
+    public static function ajaxStart(): void
+    {
+        self::ajaxGuard();
+        BTL_Scheduler::schedule([]);
+        wp_send_json_success(BTL_Scheduler::status());
+    }
+
     public static function renderSettingsPage(): void
     {
         if (!current_user_can('manage_woocommerce')) wp_die('Unauthorized');
 
         $snapshot = BTL_Pricing_Settings::adminSnapshot();
         $status = BTL_Rate_Sync::status();
+        $nonce = wp_create_nonce('btl_pricing_status');
+        $val = static fn($value): string => $value === null ? '' : (string) $value;
         ?>
         <div class="wrap">
             <h1>BTL Pricing Engine</h1>
             <?php if (isset($_GET['btl_notice'])): ?>
                 <div class="notice notice-info"><p><?php echo esc_html(sanitize_text_field(wp_unslash($_GET['btl_notice']))); ?></p></div>
             <?php endif; ?>
+
+            <div id="btl-pricing-status" data-ajax="<?php echo esc_url(admin_url('admin-ajax.php')); ?>" data-nonce="<?php echo esc_attr($nonce); ?>" style="max-width:1100px;margin:16px 0;padding:12px 16px;background:#fff;border:1px solid #ccd0d4">
+                <h2 style="margin-top:0">وضعیت اعمال قیمت‌ها</h2>
+                <div><strong class="btl-st-state">در حال دریافت...</strong></div>
+                <div style="background:#e5e5e5;height:10px;margin:8px 0"><div class="btl-st-bar" style="height:10px;width:0;background:#2271b1;transition:width .4s"></div></div>
+                <div class="btl-st-detail" style="line-height:2"></div>
+                <p><button type="button" class="button btl-st-start">اعمال مجدد روی همه محصولات</button></p>
+            </div>
+
             <p><strong>API status:</strong> <?php echo esc_html($status['status'] ?? 'never_tested'); ?></p>
             <p><strong>Last test:</strong> <?php echo !empty($status['checked_at']) ? esc_html(wp_date('Y-m-d H:i:s', (int)$status['checked_at'], wp_timezone())) : 'Never'; ?></p>
             <p><strong>Last successful sync:</strong> <?php echo esc_html((string)get_option('btl_last_rate_sync', 'Never')); ?></p>
@@ -316,12 +350,13 @@ final class BTL_Admin
                 <h2>Global Pricing</h2>
                 <table class="form-table">
                     <tr><th>Global Commission (%)</th><td><input name="global_commission_percent" type="number" min="0" max="100" step="0.01" value="<?php echo esc_attr((string)$snapshot['globalCommissionPercent']); ?>"></td></tr>
-                    <tr><th>Global Game Discount (%)</th><td><input name="global_game_discount_percent" type="number" min="0" max="100" step="0.01" value="<?php echo esc_attr($snapshot['globalGameDiscountPercent'] > 0 ? (string)$snapshot['globalGameDiscountPercent'] : ''); ?>"></td></tr>
+                    <tr><th>Global Game Discount (%)</th><td><input name="global_game_discount_percent" type="number" min="0" max="100" step="0.01" value="<?php echo esc_attr($val($snapshot['globalGameDiscountPercent'])); ?>"></td></tr>
                     <tr><th>Global Game Discount End Date</th><td><input name="global_game_discount_end_date" type="date" value="<?php echo esc_attr((string)$snapshot['globalGameDiscountEndDate']); ?>"></td></tr>
-                    <tr><th>Global Commission Discount (%)</th><td><input name="global_commission_discount_percent" type="number" min="0" max="100" step="0.01" value="<?php echo esc_attr($snapshot['globalCommissionDiscountPercent'] > 0 ? (string)$snapshot['globalCommissionDiscountPercent'] : ''); ?>"></td></tr>
+                    <tr><th>Global Commission Discount (%)</th><td><input name="global_commission_discount_percent" type="number" min="0" max="100" step="0.01" value="<?php echo esc_attr($val($snapshot['globalCommissionDiscountPercent'])); ?>"></td></tr>
                     <tr><th>Global Commission Discount End Date</th><td><input name="global_commission_discount_end_date" type="date" value="<?php echo esc_attr((string)$snapshot['globalCommissionDiscountEndDate']); ?>"></td></tr>
                     <tr><th>Rate Sync Interval (hours)</th><td><input name="rate_sync_interval_hours" type="number" min="1" max="168" step="1" value="<?php echo esc_attr((string)$snapshot['rateSyncIntervalHours']); ?>"></td></tr>
                 </table>
+                <p class="description">خالی = قانون قدیمی تخفیف محصولات اعمال می‌شود · ۰ = بدون تخفیف و قانون قدیمی هم غیرفعال</p>
                 <?php submit_button('Save Pricing Settings'); ?>
             </form>
             <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
@@ -331,6 +366,112 @@ final class BTL_Admin
             </form>
             <p>Credentials are read only from server constants and are never displayed or stored here.</p>
         </div>
+        <script>
+        jQuery(function ($) {
+            var box = $('#btl-pricing-status');
+            if (!box.length) return;
+            var ajaxUrl = box.data('ajax');
+            var nonce = box.data('nonce');
+            var busy = false;
+            var pollTimer = null;
+
+            function dur(sec) {
+                if (sec === null || sec === undefined) return '—';
+                sec = Math.max(0, Math.round(sec));
+                return Math.floor(sec / 60) + ':' + ('0' + (sec % 60)).slice(-2);
+            }
+
+            function when(ts) {
+                return ts ? new Date(ts * 1000).toLocaleString('fa-IR') : '—';
+            }
+
+            function stopPoll() {
+                if (pollTimer !== null) {
+                    window.clearTimeout(pollTimer);
+                    pollTimer = null;
+                }
+            }
+
+            function schedulePoll(delay) {
+                stopPoll();
+                pollTimer = window.setTimeout(poll, delay === undefined ? 5000 : delay);
+            }
+
+            function render(s) {
+                var labels = {
+                    idle: 'کاری در جریان نیست؛ همه چیز اعمال شده',
+                    running: 'در حال اعمال قیمت‌ها',
+                    stale: 'اجرای قبلی متوقف شده؛ در حال بازیابی'
+                };
+                var lines = [];
+                box.find('.btl-st-state').text(labels[s.state] || s.state);
+                box.find('.btl-st-bar').css('width', (s.state === 'idle' ? 100 : s.percent) + '%');
+
+                if (s.state !== 'idle') {
+                    lines.push('پیشرفت: ' + s.offset + ' از ' + s.total + ' محصول (' + s.percent + '٪)');
+                    lines.push('زمان سپری‌شده: ' + dur(s.elapsed) + ' | زمان باقی‌مانده تقریبی: ' + dur(s.eta));
+                    lines.push('محصولات تغییرکرده تا اینجا: ' + s.changed);
+                    if (s.errors > 0) lines.push('محصولات دارای خطای پردازش: ' + s.errors);
+                    if (s.resumes > 0 || s.skipped > 0) lines.push('ازسرگیری‌ها: ' + s.resumes + ' | پنجره‌های ردشده: ' + s.skipped);
+                    if (s.idle > 120) lines.push('صف سرور بیش از ' + s.idle + ' ثانیه حرکت نکرده؛ تا وقتی این صفحه باز است خودکار جلو برده می‌شود.');
+                }
+                if (s.pending) lines.push('یک درخواست جدید در صف است و بعد از این اجرا شروع می‌شود.');
+                if (s.cronDisabled) lines.push('WP-Cron غیرفعال است؛ اجرای Action Scheduler به cron سیستم‌عامل وابسته است.');
+
+                var r = s.revalidation || {};
+                if (r.configured === false) {
+                    lines.push('هشدار: NEXTJS_API_URL یا REVALIDATION_SECRET تنظیم نشده و کش سایت به‌صورت خودکار پاک نمی‌شود.');
+                } else if (r.configured) {
+                    lines.push('کش سایت: در صف ' + (r.pending || 0) + ' | در حال ارسال ' + (r.claimed || 0) + ' | ناموفق ' + (r.failed || 0));
+                }
+
+                var l = s.last || {};
+                if (l.finished_at) {
+                    lines.push('آخرین اجرا: ' + when(l.finished_at) + ' | مدت: ' + dur(l.duration) + ' | کل: ' + l.total + ' | تغییرکرده: ' + l.changed + ' | خطا: ' + (l.errors || 0) + ' | ردشده: ' + (l.skipped || 0) + (l.incomplete ? ' | ناقص! دوباره اعمال کن' : ''));
+                }
+
+                var el = box.find('.btl-st-detail').empty();
+                $.each(lines, function (_, line) { el.append($('<div>').text(line)); });
+            }
+
+            function poll() {
+                pollTimer = null;
+                if (busy) {
+                    schedulePoll(1000);
+                    return;
+                }
+                busy = true;
+                $.post(ajaxUrl, { action: 'btl_pricing_drive', nonce: nonce })
+                    .done(function (res) {
+                        if (res && res.success) {
+                            render(res.data);
+                            if (res.data.state === 'idle') stopPoll();
+                            else schedulePoll(5000);
+                        } else {
+                            schedulePoll(10000);
+                        }
+                    })
+                    .fail(function () { schedulePoll(10000); })
+                    .always(function () { busy = false; });
+            }
+
+            box.on('click', '.btl-st-start', function () {
+                if (!window.confirm('قیمت همه محصولات دوباره محاسبه شود؟')) return;
+                stopPoll();
+                $.post(ajaxUrl, { action: 'btl_pricing_start', nonce: nonce })
+                    .done(function (res) {
+                        if (res && res.success) {
+                            render(res.data);
+                            if (res.data.state !== 'idle') schedulePoll(0);
+                            else stopPoll();
+                        }
+                    })
+                    .fail(function () { schedulePoll(10000); });
+            });
+
+            poll();
+        });
+        </script>
         <?php
     }
 

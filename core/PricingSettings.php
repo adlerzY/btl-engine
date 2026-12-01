@@ -79,9 +79,9 @@ final class BTL_Pricing_Settings
 
         return [
             'globalCommissionPercent' => self::percentage($settings['global_commission_percent'] ?? $settings['btl_global_commission_percent'] ?? ''),
-            'globalGameDiscountPercent' => self::percentage($settings[self::GLOBAL_GAME_DISCOUNT] ?? ''),
+            'globalGameDiscountPercent' => self::configuredPercent($settings[self::GLOBAL_GAME_DISCOUNT] ?? ''),
             'globalGameDiscountEndDate' => self::normalizeDate($settings[self::GLOBAL_GAME_DISCOUNT_END] ?? ''),
-            'globalCommissionDiscountPercent' => self::percentage($settings[self::GLOBAL_COMMISSION_DISCOUNT] ?? ''),
+            'globalCommissionDiscountPercent' => self::configuredPercent($settings[self::GLOBAL_COMMISSION_DISCOUNT] ?? ''),
             'globalCommissionDiscountEndDate' => self::normalizeDate($settings[self::GLOBAL_COMMISSION_DISCOUNT_END] ?? ''),
             'rateSyncIntervalHours' => max(1, (int)($settings['rate_sync_interval_hours'] ?? 6)),
             'currencies' => $currencies,
@@ -211,6 +211,15 @@ final class BTL_Pricing_Settings
 
         sort($ends, SORT_NUMERIC);
         return $ends[0];
+    }
+
+    private static function configuredPercent($value): ?float
+    {
+        $raw = trim((string) $value);
+        if ($raw === '' || strtolower($raw) === 'disabled') {
+            return null;
+        }
+        return self::percentage($raw);
     }
 
     private static function sanitizeRate($value): string

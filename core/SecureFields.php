@@ -269,7 +269,7 @@ final class BTL_Secure_Fields
         }
         return $deleted;
     }
-}
+
     public static function wipeCredentialsByItem(int $orderId, int $itemId): int
     {
         global $wpdb;
@@ -332,3 +332,4 @@ final class BTL_Secure_Fields
 
         return $values;
     }
+}
