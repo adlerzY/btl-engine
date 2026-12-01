@@ -91,7 +91,7 @@ final class BTL_Navasan_Rate_Gateway implements BTL_Rate_Gateway
                 'status' => $missing ? 'partial_success' : 'healthy',
                 'message' => $missing ? 'Some rates are valid; missing currencies will use fallback.' : 'All required exchange rates are valid.',
                 'rates' => $rates,
-                'missing' => [],
+                'missing' => $missing,
                 'checked_at' => time(),
             ];
         }

@@ -162,9 +162,10 @@ final class BTL_Price_Engine
                     'btl'
                 );
             }
-                if (class_exists('BTL_GraphQL')) {
-                    BTL_GraphQL::invalidate_archive_pricing($product_id);
-                }
+
+            if (class_exists('BTL_GraphQL')) {
+                BTL_GraphQL::invalidate_archive_pricing($product_id);
+            }
 
             if (
                 $changed &&
@@ -224,6 +225,13 @@ final class BTL_Price_Engine
         $currency = strtoupper((string)$currency);
         $rate = isset($rates[$currency]) ? (float)$rates[$currency] : null;
         $base = self::priceValue($variation->get_meta('base_foreign_price'));
+
+        // Never erase a previously calculated price just because a currency rate
+        // is temporarily unavailable (for example, a partial API response).
+        if ($base !== null && ($rate === null || $rate <= 0)) {
+            return false;
+        }
+
         $gameDiscount = self::effectiveVariationDiscount($variation, 'game', $base);
         $commissionDiscount = self::effectiveVariationDiscount($variation, 'commission');
         $globalCommission = self::globalCommission();
@@ -337,7 +345,6 @@ final class BTL_Price_Engine
             $product->set_price($activeValue);
             $dirty = true;
         }
-
 
         return $dirty;
     }

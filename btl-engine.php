@@ -45,6 +45,8 @@ register_deactivation_hook(__FILE__, function () {
         'btl_otp_cleanup',
         'btl_login_attempts_cleanup',
         'btl_pricing_discount_boundary',
+        'btl_discount_sweep',
+        'btl_discount_sweep_continue',
         'btl_sms_send_payment',
         'btl_sms_send_new_ticket',
         'btl_sms_send_ticket_reply',
@@ -60,6 +62,7 @@ register_deactivation_hook(__FILE__, function () {
     delete_option('btl_batch_lock_v2');
     delete_option('btl_revalidate_lock_v2');
     delete_option('btl_rate_sync_last_health_check');
+    delete_transient('btl_discount_sweep_armed');
     delete_transient('btl_batch_pending_request');
     foreach ($hooks as $hook) {
         wp_clear_scheduled_hook($hook);

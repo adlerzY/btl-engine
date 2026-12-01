@@ -139,6 +139,36 @@ add_action('woocommerce_save_product_variation', ['BTL_Price_Engine', 'handle_pr
 add_action('action_scheduler_begin_execution', ['BTL_Invalidation', 'reset_request_state']);
 add_action('btl_sync_exchange_rates', ['BTL_Rate_Sync', 'run']);
 add_action('btl_pricing_discount_boundary', ['BTL_Price_Engine', 'handle_discount_boundary'], 10, 2);
+add_action('btl_discount_sweep', ['BTL_Scheduler', 'sweep_expired_discounts'], 10, 0);
+add_action('btl_discount_sweep_continue', ['BTL_Scheduler', 'sweep_expired_discounts'], 10, 1);
+add_action('action_scheduler_init', static function (): void {
+    if (get_transient('btl_discount_sweep_armed')) {
+        return;
+    }
+
+    if (!function_exists('as_has_scheduled_action') || !function_exists('as_schedule_recurring_action')) {
+        return;
+    }
+
+    if (as_has_scheduled_action('btl_discount_sweep', [], 'btl')) {
+        set_transient('btl_discount_sweep_armed', 1, HOUR_IN_SECONDS);
+        return;
+    }
+
+    $actionId = as_schedule_recurring_action(
+        time() + 120,
+        600,
+        'btl_discount_sweep',
+        [],
+        'btl'
+    );
+
+    if ($actionId) {
+        set_transient('btl_discount_sweep_armed', 1, HOUR_IN_SECONDS);
+    } else {
+        BTL_Helpers::logger('DiscountSweep: failed to schedule recurring sweep action.');
+    }
+});
 add_action('update_option_btl_pricing_settings', ['BTL_Rate_Sync', 'maybe_reschedule'], 20, 2);
 add_action('update_option_btl_pricing_settings', ['BTL_Scheduler', 'on_pricing_settings_updated'], 25, 2);
 

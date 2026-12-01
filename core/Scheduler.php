@@ -12,11 +12,12 @@ final class BTL_Scheduler
     private const STATE_PREFIX = 'btl_batch_ids_';
     private const CHUNK_SUFFIX = '_c';
     private const IDS_PER_ROW = 500;
+    private const BATCH_TAGS_PREFIX = 'btl_batch_tags_';
 
     private const PENDING_KEY = 'btl_batch_pending_request';
     private const PENDING_OPTION = 'btl_batch_pending_request_v2';
-    private const DEFAULT_BATCH_SIZE = 10;
-    private const MAX_BATCH_SIZE = 50;
+    private const DEFAULT_BATCH_SIZE = 5;
+    private const MAX_BATCH_SIZE = 10;
 
     private const WATCHDOG_IDLE = 600; // 10 minutes without progress = stalled.
     private const STEP_LEASE = 900;
@@ -59,6 +60,9 @@ final class BTL_Scheduler
 
         foreach ($fullRepriceKeys as $key) {
             if ((string)($old[$key] ?? '') !== (string)($new[$key] ?? '')) {
+                // A new global discount window must not inherit the previous
+                // window's expired-sweep marker.
+                delete_option('btl_discount_sweep_global_done');
                 self::schedule([]);
                 if (class_exists('BTL_Price_Engine')) {
                     BTL_Price_Engine::scheduleGlobalDiscountBoundary();
@@ -141,7 +145,7 @@ final class BTL_Scheduler
     }
 
     /**
-     * Schedule a batch. An empty currency list means a full affected-catalog scan.
+     * Schedule a batch. An empty currency list means a full catalog scan.
      * While another batch is running, requests are merged into a pending rerun.
      */
     public static function schedule(array $changedCurrencies = []): void
@@ -163,6 +167,9 @@ final class BTL_Scheduler
             // Recover a stale lock and clean its orphaned state before retrying.
             $stale_token = (string) ($lock['token'] ?? '');
             if ($stale_token !== '' && self::delete_lock_if_owned($lock)) {
+                // The stale batch may already have changed prices. Preserve its
+                // accumulated cache tags before deleting its recovery state.
+                self::queue_batch_revalidation($stale_token);
                 self::cleanup_storage($stale_token);
             } else {
                 self::queue_pending_request($changedCurrencies);
@@ -245,7 +252,11 @@ final class BTL_Scheduler
         self::arm_watchdog($token);
     }
 
-    public static function process_step($token = '', $offset = 0): void
+    /**
+     * Process consecutive chunks for up to roughly 15 seconds per action.
+     * If work remains, a new Action Scheduler step is queued at the next offset.
+     */
+    public static function process_step($token = '', $offset = 0, int $maxSeconds = 5): void
     {
         $token = (string) $token;
         $offset = max(0, (int) $offset);
@@ -254,74 +265,88 @@ final class BTL_Scheduler
             return;
         }
 
-        $lock = self::read_lock();
+        $deadline = microtime(true) + max(1, min(5, $maxSeconds));
 
-        if ($lock === null || ($lock['token'] ?? '') !== $token) {
-            self::cleanup_storage($token);
-            return;
+        while (true) {
+            $lock = self::read_lock();
+
+            if ($lock === null || ($lock['token'] ?? '') !== $token) {
+                self::cleanup_storage($token);
+                return;
+            }
+
+            $state = self::read_state($token);
+
+            if ($state === null) {
+                self::finalize($token);
+                return;
+            }
+
+            $total = (int) ($state['count'] ?? 0);
+
+            if ($total <= 0 || $offset >= $total) {
+                self::finalize($token);
+                return;
+            }
+
+            if (!self::claim_step($token, $offset)) {
+                return;
+            }
+
+            $currencies = array_values(array_filter(array_map(
+                'strval',
+                (array) ($state['currencies'] ?? [])
+            )));
+            $currencies = $currencies ? $currencies : null;
+
+            $chunk = self::read_ids($token, $state, $offset, self::get_batch_size());
+
+            if (!$chunk) {
+                if (self::complete_step($token, $offset, $total)) {
+                    self::finalize($token);
+                }
+                return;
+            }
+
+            $chunk_errors = 0;
+            $changed = self::process_chunk($chunk, $currencies, $chunk_errors, $token);
+
+            if ($changed > 0) {
+                self::bump_changed($token, $changed);
+            }
+            if ($chunk_errors > 0) {
+                self::bump_errors($token, $chunk_errors);
+            }
+
+            $next_offset = $offset + count($chunk);
+
+            if (!self::complete_step($token, $offset, $next_offset)) {
+                return;
+            }
+
+            if ($next_offset >= $total) {
+                self::finalize($token);
+                return;
+            }
+
+            if (microtime(true) >= $deadline) {
+                self::queue_step($token, $next_offset);
+                return;
+            }
+
+            $offset = $next_offset;
         }
-
-        $state = self::read_state($token);
-
-        if ($state === null) {
-            self::finalize($token);
-            return;
-        }
-
-        $total = (int) ($state['count'] ?? 0);
-
-        if ($total <= 0 || $offset >= $total) {
-            self::finalize($token);
-            return;
-        }
-
-        if (!self::claim_step($token, $offset)) {
-            return;
-        }
-
-        $batch_size = self::get_batch_size();
-
-        $currencies = array_values(array_filter(array_map(
-            'strval',
-            (array) ($state['currencies'] ?? [])
-        )));
-        $currencies = $currencies ? $currencies : null;
-
-        $chunk = self::read_ids($token, $state, $offset, $batch_size);
-
-        if (!$chunk) {
-            self::complete_step($token, $offset, $total);
-            self::finalize($token);
-            return;
-        }
-
-        $chunk_errors = 0;
-        $changed = self::process_chunk($chunk, $currencies, $chunk_errors);
-
-        if ($changed > 0) {
-            self::bump_changed($token, $changed);
-        }
-        if ($chunk_errors > 0) {
-            self::bump_errors($token, $chunk_errors);
-        }
-
-        $next_offset = $offset + count($chunk);
-
-        if ($next_offset < $total) {
-            self::complete_step($token, $offset, $next_offset);
-            self::queue_step($token, $next_offset);
-            return;
-        }
-
-        self::complete_step($token, $offset, $next_offset);
-        self::finalize($token);
     }
 
     /**
      * @return int Number of products whose price data actually changed.
      */
-    public static function process_chunk(array $products, ?array $currencies = null, ?int &$errorCount = null): int
-    {
+    public static function process_chunk(
+        array $products,
+        ?array $currencies = null,
+        ?int &$errorCount = null,
+        ?string $batchToken = null
+    ): int {
         if ($errorCount !== null) {
             $errorCount = 0;
         }
@@ -398,83 +423,263 @@ final class BTL_Scheduler
         }
 
         if ($tags) {
-            // Queue per worker instead of waiting for the whole catalog. This makes
-            // partial failures safe and prevents a giant changed-ID state payload.
-            btl_queue_revalidation(array_keys($tags));
+            if ($batchToken !== null && $batchToken !== '') {
+                self::append_batch_tags($batchToken, array_keys($tags));
+            } else {
+                btl_queue_revalidation(array_keys($tags));
+            }
         }
 
         return count($changed_ids);
     }
 
     /**
-     * Finds only published parents touched by the selected currency meta values.
-     * Variations resolve to their parent ID; simple products remain their own ID.
+     * Finds every published variable-product parent that has a published/private
+     * variation. Currency filtering is intentionally left to Price_Engine::calculate().
      */
     public static function get_affected_product_ids(array $currencies = []): array
     {
         global $wpdb;
 
-        $currencies = self::normalize_currencies($currencies);
-        $regionValues = [];
-        foreach (BTL_Region_Registry::all() as $region => $config) {
-            if (!$currencies || in_array($config['currency'], $currencies, true)) {
-                $regionValues = array_merge($regionValues, BTL_Region_Registry::aliases((string) $region));
-            }
-        }
-        $regionValues = array_values(array_unique($regionValues));
-        $regionKeys = ['attribute_pa_region_shop','attribute_region_shop','attribute_region','attribute_ریجن','attribute_pa_region','attribute_pa_ریجن'];
-        $keyPlaceholders = implode(',', array_fill(0, count($regionKeys), '%s'));
-        $valuePlaceholders = implode(',', array_fill(0, count($regionValues), '%s'));
-        $legacyPlaceholders = $currencies ? implode(',', array_fill(0, count($currencies), '%s')) : '';
-        $args = array_merge($regionKeys, $regionValues);
-        $metaPredicate = "(pm.meta_key IN ({$keyPlaceholders}) AND pm.meta_value IN ({$valuePlaceholders}))";
-        if ($currencies) {
-            $metaPredicate .= " OR (pm.meta_key = 'base_currency_type' AND pm.meta_value IN ({$legacyPlaceholders}))";
-            $args = array_merge($args, $currencies);
-        } else {
-            $metaPredicate .= " OR (pm.meta_key = 'base_currency_type' AND pm.meta_value <> '')";
-        }
+        $sql = "SELECT DISTINCT v.post_parent
+                FROM {$wpdb->posts} v
+                INNER JOIN {$wpdb->posts} parent
+                    ON parent.ID = v.post_parent
+                WHERE v.post_type = 'product_variation'
+                  AND v.post_status IN ('publish', 'private')
+                  AND v.post_parent > 0
+                  AND parent.post_type = 'product'
+                  AND parent.post_status = 'publish'
+                ORDER BY v.post_parent ASC";
 
-        $sql = "SELECT DISTINCT
-                    IF(
-                        p.post_type = 'product_variation',
-                        p.post_parent,
-                        p.ID
-                    ) AS pid
-                FROM {$wpdb->postmeta} pm
-                INNER JOIN {$wpdb->posts} p
-                    ON p.ID = pm.post_id
-                LEFT JOIN {$wpdb->posts} parent
-                    ON (
-                        p.post_type = 'product_variation'
-                        AND parent.ID = p.post_parent
-                    )
-                WHERE ({$metaPredicate})
-                  AND (
-                        (p.post_type = 'product' AND p.post_status = 'publish')
-                        OR
-                        (
-                            p.post_type = 'product_variation'
-                            AND parent.post_status = 'publish'
-                        )
-                  )";
-
-        $raw = $args
-            ? $wpdb->get_col($wpdb->prepare($sql, $args))
-            : $wpdb->get_col($sql);
-
+        $raw = $wpdb->get_col($sql);
         if (!$raw) {
             return [];
         }
 
-        $ids = array_filter(array_map('intval', $raw), static function (int $id): bool {
-            return $id > 0;
-        });
-
-        $ids = array_values(array_unique($ids));
+        $ids = array_values(array_unique(array_filter(
+            array_map('intval', (array) $raw),
+            static fn(int $id): bool => $id > 0
+        )));
         sort($ids, SORT_NUMERIC);
 
         return $ids;
+    }
+
+    /**
+     * Backfill for variation discount-boundary actions that were never scheduled
+     * or were lost. Work is grouped by parent and currency, and markers are only
+     * written after a successful calculate() call.
+     */
+    public static function sweep_expired_discounts($afterVariationId = 0): void
+    {
+        $afterVariationId = max(0, (int) $afterVariationId);
+        $sweepLimit = 20;
+        if (!function_exists('wc_get_product')) {
+            return;
+        }
+
+        global $wpdb;
+        $now = time();
+        $rows = $wpdb->get_results($wpdb->prepare(
+            "SELECT
+                variation.ID AS variation_id,
+                variation.post_parent AS product_id,
+                MAX(CAST(discount.meta_value AS UNSIGNED)) AS end_at,
+                COALESCE(MAX(CAST(swept.meta_value AS UNSIGNED)), 0) AS swept_at
+             FROM {$wpdb->posts} variation
+             INNER JOIN {$wpdb->posts} parent
+                ON parent.ID = variation.post_parent
+               AND parent.post_type = 'product'
+               AND parent.post_status = 'publish'
+             INNER JOIN {$wpdb->postmeta} discount
+                ON discount.post_id = variation.ID
+               AND discount.meta_key IN ('_btl_game_discount_end_at', '_btl_commission_discount_end_at')
+             LEFT JOIN {$wpdb->postmeta} swept
+                ON swept.post_id = variation.ID
+               AND swept.meta_key = '_btl_discount_swept'
+             WHERE variation.ID > %d
+               AND variation.post_type = 'product_variation'
+               AND variation.post_status IN ('publish', 'private')
+               AND variation.post_parent > 0
+               AND CAST(discount.meta_value AS UNSIGNED) BETWEEN 1 AND %d
+             GROUP BY variation.ID, variation.post_parent
+             HAVING end_at > swept_at
+             ORDER BY variation.ID ASC
+             LIMIT {$sweepLimit}",
+            $afterVariationId,
+            $now
+        ));
+
+        $groups = [];
+        $rates = BTL_Price_Engine::rates();
+
+        foreach ((array) $rows as $row) {
+            $variationId = (int) ($row->variation_id ?? 0);
+            $productId = (int) ($row->product_id ?? 0);
+            $endAt = (int) ($row->end_at ?? 0);
+
+            if ($variationId < 1 || $productId < 1 || $endAt < 1) {
+                continue;
+            }
+
+            $variation = wc_get_product($variationId);
+            if (!$variation instanceof WC_Product_Variation) {
+                continue;
+            }
+
+            $region = BTL_Region_Registry::fromVariation($variation);
+            $currency = strtoupper((string) ($region['currency'] ?? ''));
+            if ($currency === '') {
+                BTL_Helpers::logger(sprintf(
+                    'DiscountSweep: variation %d has an unsupported region; leaving it for a later sweep.',
+                    $variationId
+                ));
+                continue;
+            }
+
+            $rate = isset($rates[$currency]) ? (float) $rates[$currency] : 0.0;
+            if ($rate <= 0) {
+                BTL_Helpers::logger(sprintf(
+                    'DiscountSweep: rate for %s is unavailable; variation %d remains pending.',
+                    $currency,
+                    $variationId
+                ));
+                continue;
+            }
+
+            $basePrice = BTL_Price_Engine::priceValue($variation->get_meta('base_foreign_price'));
+            if ($basePrice === null) {
+                // No source price exists to recalculate. Marking this prevents an
+                // endless sweep; normal product/variation saves will still run the engine.
+                update_post_meta($variationId, '_btl_discount_swept', (string) $endAt);
+                continue;
+            }
+
+            $groups[$productId][$currency][] = [
+                'variation_id' => $variationId,
+                'end_at' => $endAt,
+            ];
+        }
+
+        $revalidationTags = [];
+
+        foreach ($groups as $productId => $currencies) {
+            $product = wc_get_product((int) $productId);
+            if (!$product instanceof WC_Product_Variable) {
+                continue;
+            }
+
+            foreach ($currencies as $currency => $variationRows) {
+                $hasInvalidation = class_exists('BTL_Invalidation');
+                $changed = false;
+                $calculationSucceeded = false;
+                $deferredIds = [];
+
+                if ($hasInvalidation) {
+                    BTL_Invalidation::suspend();
+                }
+
+                try {
+                    $changed = BTL_Price_Engine::calculate(
+                        (int) $productId,
+                        false,
+                        [(string) $currency]
+                    );
+                    $calculationSucceeded = true;
+                } catch (Throwable $e) {
+                    BTL_Helpers::logger(sprintf(
+                        'DiscountSweep: product %d (%s) failed: %s',
+                        (int) $productId,
+                        (string) $currency,
+                        $e->getMessage()
+                    ));
+                } finally {
+                    if ($hasInvalidation) {
+                        $deferredIds = BTL_Invalidation::resume();
+                    }
+                }
+
+                $affectedIds = $deferredIds;
+                if ($changed) {
+                    $affectedIds[] = (int) $productId;
+                }
+                $affectedIds = array_values(array_unique(array_filter(array_map('intval', $affectedIds))));
+
+                foreach ($affectedIds as $affectedId) {
+                    if (function_exists('wc_delete_product_transients')) {
+                        wc_delete_product_transients($affectedId);
+                    }
+                    if ($hasInvalidation) {
+                        BTL_Invalidation::bustPricingCache($affectedId);
+                        foreach (BTL_Invalidation::tagsForProduct(
+                            $affectedId,
+                            BTL_Invalidation::SCOPE_PRICING
+                        ) as $tag) {
+                            $revalidationTags[$tag] = true;
+                        }
+                    }
+                }
+
+                // A thrown error may follow a partial save. Keep its markers unset
+                // so the next sweep retries the full parent/currency calculation.
+                if (!$calculationSucceeded) {
+                    continue;
+                }
+
+                foreach ($variationRows as $variationRow) {
+                    update_post_meta(
+                        (int) $variationRow['variation_id'],
+                        '_btl_discount_swept',
+                        (string) (int) $variationRow['end_at']
+                    );
+                }
+            }
+        }
+
+        if ($revalidationTags && function_exists('btl_queue_revalidation')) {
+            btl_queue_revalidation(array_keys($revalidationTags));
+        }
+
+        // Never process an unbounded expiry backlog in one PHP request. Continue
+        // with the next variation-ID window as a separate Action Scheduler job.
+        if (count((array) $rows) >= $sweepLimit && function_exists('as_schedule_single_action')) {
+            $lastRow = end($rows);
+            $lastVariationId = (int) ($lastRow->variation_id ?? 0);
+            if ($lastVariationId > $afterVariationId) {
+                $args = [$lastVariationId];
+                if (!function_exists('as_has_scheduled_action') || !as_has_scheduled_action(
+                    'btl_discount_sweep_continue',
+                    $args,
+                    self::GROUP
+                )) {
+                    as_schedule_single_action(
+                        time() + 30,
+                        'btl_discount_sweep_continue',
+                        $args,
+                        self::GROUP
+                    );
+                }
+            }
+        }
+
+        $expiredGlobalEnds = [];
+        foreach (['game', 'commission'] as $type) {
+            $discount = BTL_Pricing_Settings::globalDiscount($type);
+            $end = (int) ($discount['end'] ?? 0);
+            if (!empty($discount['configured']) && $end > 0 && $end <= $now) {
+                $expiredGlobalEnds[] = $end;
+            }
+        }
+
+        if ($expiredGlobalEnds && function_exists('as_schedule_single_action')) {
+            $latestEnd = max($expiredGlobalEnds);
+            $alreadySwept = (int) get_option('btl_discount_sweep_global_done', 0);
+            if ($latestEnd > $alreadySwept) {
+                self::schedule([]);
+                update_option('btl_discount_sweep_global_done', $latestEnd, false);
+            }
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -491,6 +696,11 @@ final class BTL_Scheduler
     private static function chunk_key(string $token, int $row): string
     {
         return self::STATE_PREFIX . $token . self::CHUNK_SUFFIX . $row;
+    }
+
+    private static function batch_tags_key(string $token): string
+    {
+        return self::BATCH_TAGS_PREFIX . $token;
     }
 
     private static function write_state(string $token, array $ids, array $currencies): void
@@ -512,6 +722,37 @@ final class BTL_Scheduler
             'changed' => 0,
             'errors' => 0,
         ], '', 'no');
+
+        delete_option(self::batch_tags_key($token));
+        add_option(self::batch_tags_key($token), [], '', 'no');
+    }
+
+    private static function append_batch_tags(string $token, array $tags): void
+    {
+        $tags = array_values(array_unique(array_filter(array_map('strval', $tags))));
+        if ($token === '' || !$tags) {
+            return;
+        }
+
+        $key = self::batch_tags_key($token);
+        for ($attempt = 0; $attempt < 8; $attempt++) {
+            $current = get_option($key, null);
+            $current = is_array($current) ? $current : [];
+            $next = array_values(array_unique(array_merge($current, $tags)));
+
+            if ($current === $next) {
+                return;
+            }
+
+            if (self::compare_and_swap_option($key, $current, $next)) {
+                return;
+            }
+        }
+
+        BTL_Helpers::logger(sprintf(
+            'Scheduler: unable to persist revalidation tags for batch %s.',
+            $token
+        ));
     }
 
     private static function read_state(string $token): ?array
@@ -656,7 +897,7 @@ final class BTL_Scheduler
         }
 
         $action_id = as_schedule_single_action(
-            time() + 1,
+            time() + 5,
             'btl_batch_step',
             [
                 'token' => $token,
@@ -794,6 +1035,27 @@ final class BTL_Scheduler
         self::queue_step($token, $resume_from);
     }
 
+    private static function queue_batch_revalidation(string $token): void
+    {
+        if ($token === '' || !function_exists('btl_queue_revalidation')) {
+            return;
+        }
+
+        $state = self::read_state($token);
+        $changed = (int) ($state['changed'] ?? 0);
+        $tags = get_option(self::batch_tags_key($token), []);
+        $tags = is_array($tags) ? $tags : [];
+
+        if ($changed > 0) {
+            $tags[] = 'products-pricing';
+        }
+
+        $tags = array_values(array_unique(array_filter(array_map('strval', $tags))));
+        if ($tags) {
+            btl_queue_revalidation($tags);
+        }
+    }
+
     private static function finalize(string $token, bool $abandoned = false): void
     {
         $lock = self::read_lock();
@@ -807,6 +1069,10 @@ final class BTL_Scheduler
         $total = $state !== null ? (int) ($state['count'] ?? 0) : 0;
         $skipped = (int) ($lock['skipped'] ?? 0);
         $started = (int) ($lock['started'] ?? 0);
+
+        // Keep every product/category tag collected by successful chunks, then
+        // enqueue the complete set once the catalog pass has finished.
+        self::queue_batch_revalidation($token);
 
         self::cleanup_storage($token);
         self::delete_lock_if_owned($token);
@@ -822,10 +1088,6 @@ final class BTL_Scheduler
             'skipped' => $skipped,
             'incomplete' => $abandoned || $skipped > 0 || $errors > 0,
         ], false);
-
-        if ($changed > 0 && function_exists('btl_queue_revalidation')) {
-            btl_queue_revalidation(['products-pricing']);
-        }
 
         $pending = self::take_pending_request();
         if ($pending !== null) {
@@ -884,10 +1146,10 @@ final class BTL_Scheduler
         return $out;
     }
 
-    public static function drive(int $seconds = 12): array
+    public static function drive(int $seconds = 3): array
     {
-        $deadline = microtime(true) + max(1, $seconds);
-        $last = -1;
+        $seconds = max(1, min(3, $seconds));
+        $deadline = microtime(true) + $seconds;
         $recovered = false;
 
         while (microtime(true) < $deadline) {
@@ -903,17 +1165,16 @@ final class BTL_Scheduler
                 }
                 $recovered = true;
                 self::schedule([]);
-                $last = -1;
                 continue;
             }
 
-            $offset = (int) ($lock['offset'] ?? 0);
-            if ($offset === $last) {
-                break;
-            }
-
-            $last = $offset;
-            self::process_step((string) $lock['token'], $offset);
+            $remaining = max(1, (int) floor($deadline - microtime(true)));
+            self::process_step(
+                (string) $lock['token'],
+                (int) ($lock['offset'] ?? 0),
+                min(3, $remaining)
+            );
+            break;
         }
 
         if (self::read_lock() === null && class_exists('BTL_Revalidator')) {
@@ -1150,6 +1411,7 @@ final class BTL_Scheduler
         }
 
         delete_option(self::state_key($token));
+        delete_option(self::batch_tags_key($token));
     }
 
     /** @deprecated Legacy compatibility for already scheduled actions. */
@@ -1168,7 +1430,9 @@ final class BTL_Scheduler
     {
         $lock = self::read_lock();
         if ($lock !== null && !self::lock_is_active($lock)) {
-            self::cleanup_storage((string) ($lock['token'] ?? ''));
+            $token = (string) ($lock['token'] ?? '');
+            self::queue_batch_revalidation($token);
+            self::cleanup_storage($token);
             self::delete_lock_if_owned($lock);
         }
     }
