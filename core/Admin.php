@@ -11,6 +11,8 @@ final class BTL_Admin
         add_action('admin_post_btl_test_rate_api', [self::class, 'testRateApi']);
         add_action('wp_ajax_btl_pricing_drive', [self::class, 'ajaxDrive']);
         add_action('wp_ajax_btl_pricing_start', [self::class, 'ajaxStart']);
+        add_action('wp_ajax_btl_pricing_ping', [self::class, 'ajaxPing']);
+        add_action('wp_ajax_btl_pricing_retry_publish', [self::class, 'ajaxRetryPublish']);
         add_action(
             'woocommerce_variation_options_pricing',
             [self::class, 'fields'],
@@ -286,14 +288,27 @@ final class BTL_Admin
     public static function ajaxDrive(): void
     {
         self::ajaxGuard();
-        wp_send_json_success(BTL_Scheduler::drive(12));
+        wp_send_json_success(BTL_Scheduler::drive(3));
     }
 
     public static function ajaxStart(): void
     {
         self::ajaxGuard();
         BTL_Scheduler::schedule([]);
-        wp_send_json_success(BTL_Scheduler::status());
+        wp_send_json_success(BTL_Scheduler::drive(2));
+    }
+
+    public static function ajaxPing(): void
+    {
+        self::ajaxGuard();
+        wp_send_json_success(BTL_Revalidator::ping());
+    }
+
+    public static function ajaxRetryPublish(): void
+    {
+        self::ajaxGuard();
+        $count = BTL_Revalidator::retry_failed();
+        wp_send_json_success(['retried' => $count, 'status' => BTL_Scheduler::drive(2)]);
     }
 
     public static function renderSettingsPage(): void
@@ -303,25 +318,75 @@ final class BTL_Admin
         $snapshot = BTL_Pricing_Settings::adminSnapshot();
         $status = BTL_Rate_Sync::status();
         $nonce = wp_create_nonce('btl_pricing_status');
+        $tickUrl = rest_url('btl/v1/tick');
         $val = static fn($value): string => $value === null ? '' : (string) $value;
         ?>
+        <style>
+            #btl-pricing-status{max-width:1100px;margin:16px 0;padding:16px 18px;background:#fff;border:1px solid #ccd0d4;direction:rtl;text-align:right}
+            #btl-pricing-status .btl-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap}
+            #btl-pricing-status h2{margin:0 0 6px}
+            #btl-pricing-status .btl-dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-left:8px;background:#8c8f94}
+            #btl-pricing-status .btl-dot.btl-ok{background:#00a32a}
+            #btl-pricing-status .btl-dot.btl-run{background:#2271b1}
+            #btl-pricing-status .btl-dot.btl-warn{background:#dba617}
+            #btl-pricing-status .btl-steps{display:flex;gap:8px;list-style:none;margin:14px 0 10px;padding:0;flex-wrap:wrap}
+            #btl-pricing-status .btl-steps li{flex:1;min-width:150px;padding:8px 10px;background:#f0f0f1;border-bottom:3px solid #dcdcde;color:#646970;font-size:12px}
+            #btl-pricing-status .btl-steps li.is-done{background:#edfaef;border-color:#00a32a;color:#1e4620}
+            #btl-pricing-status .btl-steps li.is-active{background:#f0f6fc;border-color:#2271b1;color:#0a4b78;font-weight:600}
+            #btl-pricing-status .btl-bar{background:#e5e5e5;height:10px;margin:8px 0;overflow:hidden}
+            #btl-pricing-status .btl-st-bar{height:10px;width:0;background:#2271b1;transition:width .4s}
+            #btl-pricing-status .btl-st-bar.is-pulse{animation:btlpulse 1.2s infinite}
+            @keyframes btlpulse{0%{opacity:1}50%{opacity:.4}100%{opacity:1}}
+            #btl-pricing-status .btl-tiles{display:flex;gap:10px;flex-wrap:wrap;margin:12px 0}
+            #btl-pricing-status .btl-tile{flex:1;min-width:130px;padding:10px 12px;border:1px solid #dcdcde;background:#fafafa}
+            #btl-pricing-status .btl-tile b{display:block;font-size:20px}
+            #btl-pricing-status .btl-tile span{font-size:12px;color:#646970}
+            #btl-pricing-status .btl-line{padding:3px 0;font-size:13px}
+            #btl-pricing-status .btl-line.btl-warn{color:#8a6100}
+            #btl-pricing-status .btl-line.btl-bad{color:#b32d2e}
+            #btl-pricing-status .btl-line.btl-ok{color:#1e4620}
+            #btl-pricing-status .btl-alert{margin-top:12px;padding:10px 12px;border-right:4px solid #72aee6;background:#f0f6fc;line-height:1.9;font-size:13px}
+            #btl-pricing-status .btl-alert.btl-warn{border-color:#dba617;background:#fcf9e8}
+            #btl-pricing-status .btl-alert.btl-bad{border-color:#d63638;background:#fcf0f1}
+            #btl-pricing-status .btl-code{display:block;direction:ltr;text-align:left;margin:6px 0;padding:8px;background:#1d2327;color:#f0f0f1;white-space:pre-wrap;word-break:break-all}
+            #btl-pricing-status .btl-btns{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}
+        </style>
+
         <div class="wrap">
             <h1>BTL Pricing Engine</h1>
             <?php if (isset($_GET['btl_notice'])): ?>
                 <div class="notice notice-info"><p><?php echo esc_html(sanitize_text_field(wp_unslash($_GET['btl_notice']))); ?></p></div>
             <?php endif; ?>
 
-            <div id="btl-pricing-status" data-ajax="<?php echo esc_url(admin_url('admin-ajax.php')); ?>" data-nonce="<?php echo esc_attr($nonce); ?>" style="max-width:1100px;margin:16px 0;padding:12px 16px;background:#fff;border:1px solid #ccd0d4">
-                <h2 style="margin-top:0">وضعیت اعمال قیمت‌ها</h2>
-                <div><strong class="btl-st-state">در حال دریافت...</strong></div>
-                <div style="background:#e5e5e5;height:10px;margin:8px 0"><div class="btl-st-bar" style="height:10px;width:0;background:#2271b1;transition:width .4s"></div></div>
-                <div class="btl-st-detail" style="line-height:2"></div>
-                <p><button type="button" class="button btl-st-start">اعمال مجدد روی همه محصولات</button></p>
+            <div id="btl-pricing-status" data-ajax="<?php echo esc_url(admin_url('admin-ajax.php')); ?>" data-nonce="<?php echo esc_attr($nonce); ?>" data-tick="<?php echo esc_attr($tickUrl); ?>">
+                <div class="btl-head">
+                    <div>
+                        <h2>وضعیت اعمال قیمت‌ها</h2>
+                        <div><span class="btl-dot"></span><strong class="btl-st-state">در حال دریافت...</strong></div>
+                    </div>
+                    <div>
+                        <button type="button" class="button button-primary btl-st-start">اعمال قیمت‌ها روی همه محصولات</button>
+                    </div>
+                </div>
+
+                <ol class="btl-steps">
+                    <li data-n="1">۱. آماده‌سازی صف</li>
+                    <li data-n="2">۲. محاسبه و ذخیره قیمت‌ها</li>
+                    <li data-n="3">۳. تازه‌سازی سایت</li>
+                    <li data-n="4">۴. پایان</li>
+                </ol>
+
+                <div class="btl-bar"><div class="btl-st-bar"></div></div>
+                <div class="btl-st-progress"></div>
+                <div class="btl-tiles"></div>
+                <div class="btl-st-detail"></div>
+                <div class="btl-alerts"></div>
             </div>
 
             <p><strong>API status:</strong> <?php echo esc_html($status['status'] ?? 'never_tested'); ?></p>
             <p><strong>Last test:</strong> <?php echo !empty($status['checked_at']) ? esc_html(wp_date('Y-m-d H:i:s', (int)$status['checked_at'], wp_timezone())) : 'Never'; ?></p>
             <p><strong>Last successful sync:</strong> <?php echo esc_html((string)get_option('btl_last_rate_sync', 'Never')); ?></p>
+
             <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" style="margin-top:24px;max-width:1100px">
                 <input type="hidden" name="action" value="btl_save_pricing_settings">
                 <?php wp_nonce_field('btl_save_pricing_settings'); ?>
@@ -366,23 +431,46 @@ final class BTL_Admin
             </form>
             <p>Credentials are read only from server constants and are never displayed or stored here.</p>
         </div>
+
         <script>
         jQuery(function ($) {
             var box = $('#btl-pricing-status');
             if (!box.length) return;
+
             var ajaxUrl = box.data('ajax');
             var nonce = box.data('nonce');
+            var tickUrl = box.data('tick');
             var busy = false;
             var pollTimer = null;
+            var pingText = '';
+            var pingOk = null;
+            var lastFinished = 0;
 
+            var STAT_LINES = [
+                ['no_region', 'تنوع بدون ریجن معتبر (مثلاً ریجن حذف‌شده مثل TR یا ثبت‌نشده)', 'warn'],
+                ['no_base', 'تنوع بدون قیمت پایه خارجی؛ قیمت خالی و غیرفعال می‌شود', 'warn'],
+                ['no_rate', 'نرخ ارز در دسترس نبود؛ قیمت این تنوع‌ها دست‌نخورده ماند', 'bad']
+            ];
+
+            function faDigits(v) {
+                return String(v).replace(/\d/g, function (d) { return '۰۱۲۳۴۵۶۷۸۹'.charAt(d); });
+            }
+            function fa(n) { return Number(n || 0).toLocaleString('fa-IR'); }
             function dur(sec) {
                 if (sec === null || sec === undefined) return '—';
                 sec = Math.max(0, Math.round(sec));
-                return Math.floor(sec / 60) + ':' + ('0' + (sec % 60)).slice(-2);
+                var s = sec % 60;
+                return faDigits(Math.floor(sec / 60) + ':' + (s < 10 ? '0' : '') + s);
             }
-
-            function when(ts) {
-                return ts ? new Date(ts * 1000).toLocaleString('fa-IR') : '—';
+            function when(ts) { return ts ? new Date(ts * 1000).toLocaleString('fa-IR') : '—'; }
+            function ago(sec) {
+                if (sec === null || sec === undefined) return 'هرگز';
+                if (sec < 90) return fa(sec) + ' ثانیه پیش';
+                if (sec < 5400) return fa(Math.round(sec / 60)) + ' دقیقه پیش';
+                return fa(Math.round(sec / 3600)) + ' ساعت پیش';
+            }
+            function line(kind, text) {
+                return $('<div class="btl-line">').addClass('btl-' + kind).text(text);
             }
 
             function stopPoll() {
@@ -391,64 +479,148 @@ final class BTL_Admin
                     pollTimer = null;
                 }
             }
-
             function schedulePoll(delay) {
                 stopPoll();
-                pollTimer = window.setTimeout(poll, delay === undefined ? 5000 : delay);
+                pollTimer = window.setTimeout(poll, delay === undefined ? 4000 : delay);
+            }
+
+            function renderAlerts(s) {
+                var alerts = box.find('.btl-alerts').empty();
+                var runner = s.runner || {};
+                var rev = s.revalidation || {};
+
+                if (!runner.fresh) {
+                    var warn = $('<div class="btl-alert btl-warn">');
+                    warn.append($('<div>').text('هیچ اجراکننده‌ی خودکاری در ۳ دقیقه اخیر فعال نبوده؛ تا وقتی این صفحه بسته است قیمت‌ها، تخفیف‌ها و نرخ ارز خودکار پیش نمی‌روند.'));
+                    warn.append($('<div>').text(runner.secretConfigured
+                        ? 'این کرون ۱ دقیقه‌ای را روی سرور بساز:'
+                        : 'اول در wp-config.php ثابت BTL_CRON_SECRET (حداقل ۲۴ کاراکتر تصادفی) را تعریف کن، بعد این کرون ۱ دقیقه‌ای را بساز:'));
+                    warn.append($('<code class="btl-code">').text('* * * * * curl -fsS -m 40 -H "X-BTL-Cron-Secret: SECRET" "' + (runner.endpoint || tickUrl) + '" >/dev/null 2>&1'));
+                    alerts.append(warn);
+                } else {
+                    alerts.append($('<div class="btl-alert">').text('اجراکننده خودکار فعال است (آخرین ضربان: ' + ago(runner.latestAge) + ').'));
+                }
+
+                var failed = Number(rev.failed || 0);
+                var bad = failed > 0 || !!rev.lastError;
+                var revBox = $('<div class="btl-alert">').addClass(bad ? 'btl-bad' : '');
+                revBox.append($('<div>').text('کش سایت: در صف ' + fa(rev.pending) + ' | در حال ارسال ' + fa(rev.claimed) + ' | ناموفق ' + fa(failed)));
+                if (rev.configured === false) {
+                    revBox.append($('<div>').text('NEXTJS_API_URL یا REVALIDATION_SECRET در wp-config.php تنظیم نشده است.'));
+                }
+                if (rev.lastOkAt) {
+                    revBox.append($('<div>').text('آخرین ارسال موفق: ' + when(rev.lastOkAt)));
+                }
+                if (rev.lastError) {
+                    revBox.append($('<div>').text('آخرین خطا: ' + rev.lastError.message));
+                    if (rev.lastError.detail) {
+                        revBox.append($('<code class="btl-code">').text(rev.lastError.detail));
+                    }
+                }
+                if (bad) {
+                    revBox.append($('<div>').text('قیمت‌ها در وردپرس ذخیره شده‌اند؛ حتی بدون این مرحله سایت حداکثر ظرف حدود ۱۵ دقیقه خودش به‌روز می‌شود. خرید هم همیشه با قیمت سرور محاسبه می‌شود.'));
+                }
+                if (pingText) {
+                    revBox.append($('<div class="btl-line">').addClass(pingOk ? 'btl-ok' : 'btl-bad').text('نتیجه تست اتصال: ' + pingText));
+                }
+                var btns = $('<div class="btl-btns">');
+                btns.append($('<button type="button" class="button btl-ping">').text('تست اتصال به سایت'));
+                if (failed > 0) {
+                    btns.append($('<button type="button" class="button btl-retry">').text('تلاش مجدد ناموفق‌ها'));
+                }
+                revBox.append(btns);
+                alerts.append(revBox);
             }
 
             function render(s) {
-                var labels = {
-                    idle: 'کاری در جریان نیست؛ همه چیز اعمال شده',
-                    running: 'در حال اعمال قیمت‌ها',
-                    stale: 'اجرای قبلی متوقف شده؛ در حال بازیابی'
-                };
-                var lines = [];
-                box.find('.btl-st-state').text(labels[s.state] || s.state);
-                box.find('.btl-st-bar').css('width', (s.state === 'idle' ? 100 : s.percent) + '%');
+                var phase = s.phase || 'idle';
+                var running = s.state !== 'idle';
+                var last = s.last || {};
+                var finished = phase === 'idle' && !!last.finished_at;
+                var title = 'هنوز اعمال قیمتی انجام نشده';
+                var tone = 'idle';
 
-                if (s.state !== 'idle') {
-                    lines.push('پیشرفت: ' + s.offset + ' از ' + s.total + ' محصول (' + s.percent + '٪)');
-                    lines.push('زمان سپری‌شده: ' + dur(s.elapsed) + ' | زمان باقی‌مانده تقریبی: ' + dur(s.eta));
-                    lines.push('محصولات تغییرکرده تا اینجا: ' + s.changed);
-                    if (s.errors > 0) lines.push('محصولات دارای خطای پردازش: ' + s.errors);
-                    if (s.resumes > 0 || s.skipped > 0) lines.push('ازسرگیری‌ها: ' + s.resumes + ' | پنجره‌های ردشده: ' + s.skipped);
-                    if (s.idle > 120) lines.push('صف سرور بیش از ' + s.idle + ' ثانیه حرکت نکرده؛ تا وقتی این صفحه باز است خودکار جلو برده می‌شود.');
-                }
-                if (s.pending) lines.push('یک درخواست جدید در صف است و بعد از این اجرا شروع می‌شود.');
-                if (s.cronDisabled) lines.push('WP-Cron غیرفعال است؛ اجرای Action Scheduler به cron سیستم‌عامل وابسته است.');
-
-                var r = s.revalidation || {};
-                if (r.configured === false) {
-                    lines.push('هشدار: NEXTJS_API_URL یا REVALIDATION_SECRET تنظیم نشده و کش سایت به‌صورت خودکار پاک نمی‌شود.');
-                } else if (r.configured) {
-                    lines.push('کش سایت: در صف ' + (r.pending || 0) + ' | در حال ارسال ' + (r.claimed || 0) + ' | ناموفق ' + (r.failed || 0));
+                if (s.state === 'stale') { title = 'اجرای قبلی متوقف شده؛ در حال بازیابی'; tone = 'warn'; }
+                else if (phase === 'pricing') { title = 'در حال محاسبه و ذخیره قیمت‌ها'; tone = 'run'; }
+                else if (phase === 'publishing') { title = 'قیمت‌ها ذخیره شد؛ در حال تازه‌سازی سایت'; tone = 'run'; }
+                else if (finished) {
+                    title = last.incomplete ? 'آخرین اجرا انجام شد، اما بعضی موارد مشکل داشتند' : 'آخرین اجرا کامل شد؛ همه چیز اعمال شده';
+                    tone = last.incomplete ? 'warn' : 'ok';
                 }
 
-                var l = s.last || {};
-                if (l.finished_at) {
-                    lines.push('آخرین اجرا: ' + when(l.finished_at) + ' | مدت: ' + dur(l.duration) + ' | کل: ' + l.total + ' | تغییرکرده: ' + l.changed + ' | خطا: ' + (l.errors || 0) + ' | ردشده: ' + (l.skipped || 0) + (l.incomplete ? ' | ناقص! دوباره اعمال کن' : ''));
+                lastFinished = Number(last.finished_at || 0);
+                box.find('.btl-st-state').text(title);
+                box.find('.btl-dot').attr('class', 'btl-dot btl-' + tone);
+
+                var current = phase === 'pricing' ? ((s.offset || 0) === 0 ? 1 : 2) : (phase === 'publishing' ? 3 : 0);
+                box.find('.btl-steps li').each(function () {
+                    var n = Number($(this).data('n'));
+                    $(this).toggleClass('is-done', finished || (current > 0 && n < current));
+                    $(this).toggleClass('is-active', current > 0 && n === current);
+                });
+
+                var pct = phase === 'pricing' ? (s.percent || 0) : ((phase === 'publishing' || finished) ? 100 : 0);
+                box.find('.btl-st-bar').css('width', pct + '%').toggleClass('is-pulse', phase === 'publishing');
+
+                var progress = '';
+                if (phase === 'pricing') {
+                    var speed = s.elapsed > 0 ? Math.round((s.offset / s.elapsed) * 60) : 0;
+                    progress = fa(s.offset) + ' از ' + fa(s.total) + ' محصول (' + fa(s.percent) + '٪) · سپری‌شده ' + dur(s.elapsed) + ' · باقی‌مانده ≈ ' + dur(s.eta) + (speed > 0 ? ' · سرعت ≈ ' + fa(speed) + ' محصول در دقیقه' : '');
+                } else if (phase === 'publishing') {
+                    var rev = s.revalidation || {};
+                    progress = 'در حال ارسال تغییرات به سایت: در صف ' + fa(rev.pending) + ' و در حال ارسال ' + fa(rev.claimed) + ' مورد';
+                }
+                box.find('.btl-st-progress').text(progress);
+
+                var stats = phase === 'pricing' ? (s.stats || {}) : (last.stats || {});
+                var tiles = [
+                    ['محصول', phase === 'pricing' ? s.total : last.total],
+                    ['تنوع تغییرکرده', stats.changed],
+                    ['بدون تغییر', stats.unchanged],
+                    ['محصول دارای خطا', phase === 'pricing' ? s.errors : last.errors]
+                ];
+                var tileBox = box.find('.btl-tiles').empty();
+                $.each(tiles, function (_, t) {
+                    tileBox.append($('<div class="btl-tile">').append($('<b>').text(fa(t[1])), $('<span>').text(t[0])));
+                });
+
+                var detail = box.find('.btl-st-detail').empty();
+                $.each(STAT_LINES, function (_, item) {
+                    if (Number(stats[item[0]] || 0) > 0) {
+                        detail.append(line(item[2], fa(stats[item[0]]) + ' ' + item[1]));
+                    }
+                });
+                var samples = phase === 'pricing' ? (s.samples || []) : (last.samples || []);
+                $.each(samples, function (_, text) { detail.append(line('bad', 'خطا: ' + text)); });
+                if (phase === 'pricing' && s.idle > 120) {
+                    detail.append(line('warn', 'صف بیش از ' + fa(s.idle) + ' ثانیه حرکت نکرده؛ اجراکننده خودکار را بررسی کن.'));
+                }
+                if (phase === 'pricing' && (s.resumes > 0 || s.skipped > 0)) {
+                    detail.append(line('warn', 'ازسرگیری‌ها: ' + fa(s.resumes) + ' | پنجره‌های ردشده: ' + fa(s.skipped)));
+                }
+                if (s.pending) {
+                    detail.append(line('', 'یک درخواست جدید در صف است و بعد از اجرای فعلی شروع می‌شود.'));
+                }
+                if (last.finished_at) {
+                    detail.append(line('', 'آخرین اجرا: ' + when(last.finished_at) + ' | مدت: ' + dur(last.duration) + (last.abandoned ? ' | رها شد!' : '')));
                 }
 
-                var el = box.find('.btl-st-detail').empty();
-                $.each(lines, function (_, line) { el.append($('<div>').text(line)); });
+                box.find('.btl-st-start').prop('disabled', running || phase === 'publishing').text(running ? 'در حال اجرا...' : 'اعمال قیمت‌ها روی همه محصولات');
+                renderAlerts(s);
             }
 
             function poll() {
                 pollTimer = null;
-                if (busy) {
-                    schedulePoll(1000);
-                    return;
-                }
+                if (busy) { schedulePoll(1000); return; }
                 busy = true;
                 $.post(ajaxUrl, { action: 'btl_pricing_drive', nonce: nonce })
                     .done(function (res) {
                         if (res && res.success) {
                             render(res.data);
-                            if (res.data.state === 'idle') stopPoll();
-                            else schedulePoll(5000);
+                            if (res.data.state !== 'idle' || res.data.phase === 'publishing') schedulePoll(4000);
+                            else stopPoll();
                         } else {
-                            schedulePoll(10000);
+                            box.find('.btl-st-state').text('نشست منقضی شده؛ صفحه را رفرش کن');
                         }
                     })
                     .fail(function () { schedulePoll(10000); })
@@ -457,16 +629,37 @@ final class BTL_Admin
 
             box.on('click', '.btl-st-start', function () {
                 if (!window.confirm('قیمت همه محصولات دوباره محاسبه شود؟')) return;
+                var before = lastFinished;
                 stopPoll();
+                $(this).prop('disabled', true);
                 $.post(ajaxUrl, { action: 'btl_pricing_start', nonce: nonce })
                     .done(function (res) {
-                        if (res && res.success) {
-                            render(res.data);
-                            if (res.data.state !== 'idle') schedulePoll(0);
-                            else stopPoll();
+                        if (!res || !res.success) return;
+                        render(res.data);
+                        var d = res.data;
+                        if (d.state === 'idle' && d.phase === 'idle' && !d.pending && Number((d.last || {}).finished_at || 0) === before) {
+                            box.find('.btl-st-detail').prepend(line('bad', 'اجرایی شروع نشد: محصول متغیر منتشرشده‌ای پیدا نشد یا Action Scheduler غیرفعال است.'));
                         }
+                        if (d.state !== 'idle' || d.phase === 'publishing') schedulePoll(1500);
                     })
-                    .fail(function () { schedulePoll(10000); });
+                    .fail(function () { schedulePoll(5000); });
+            });
+
+            box.on('click', '.btl-ping', function () {
+                $(this).prop('disabled', true).text('در حال تست...');
+                $.post(ajaxUrl, { action: 'btl_pricing_ping', nonce: nonce })
+                    .done(function (res) {
+                        pingOk = !!(res && res.success && res.data && res.data.ok);
+                        pingText = res && res.data && res.data.message ? res.data.message : 'پاسخ نامعتبر';
+                    })
+                    .fail(function () { pingOk = false; pingText = 'خطا در ارتباط با وردپرس'; })
+                    .always(function () { stopPoll(); poll(); });
+            });
+
+            box.on('click', '.btl-retry', function () {
+                $(this).prop('disabled', true).text('در حال ارسال...');
+                $.post(ajaxUrl, { action: 'btl_pricing_retry_publish', nonce: nonce })
+                    .always(function () { stopPoll(); schedulePoll(0); });
             });
 
             poll();
@@ -488,7 +681,6 @@ final class BTL_Admin
             'globalCommissionDiscountEndDate' => $_POST['global_commission_discount_end_date'] ?? '',
             'USD' => $_POST['usd_manual_fallback_rate'] ?? '',
             'EUR' => $_POST['eur_manual_fallback_rate'] ?? '',
-            'TRY' => $_POST['try_manual_fallback_rate'] ?? '',
             'UAH' => $_POST['uah_manual_fallback_rate'] ?? '',
         ];
 

@@ -17,6 +17,8 @@ final class BTL_Revalidator
     private const NEXT_BATCH_DELAY = 5;
     private const RETRY_DELAY = 60;
     private const CLAIM_LEASE = 120;
+    private const LAST_ERROR_OPTION = 'btl_revalidate_last_error';
+    private const LAST_OK_OPTION = 'btl_revalidate_last_ok';
 
     private static bool $flushScheduledThisRequest = false;
     private static bool $tableReady = false;
@@ -26,7 +28,7 @@ final class BTL_Revalidator
         add_action('btl_revalidate_flush', [self::class, 'flush'], 10);
     }
 
-    public static function stats(): array
+    private static function queue_stats(): array
     {
         $out = [
             'pending' => 0,
@@ -56,6 +58,14 @@ final class BTL_Revalidator
             $out['failed'] = is_array($failed) ? count(self::normalize_tags($failed)) : 0;
             return $out;
         }
+    public static function stats(): array
+    {
+        $out = self::queue_stats();
+        $error = get_option(self::LAST_ERROR_OPTION, []);
+        $out['lastError'] = is_array($error) && $error ? $error : null;
+        $out['lastOkAt'] = (int) get_option(self::LAST_OK_OPTION, 0);
+        return $out;
+    }
 
         self::$tableReady = true;
         $rows = $wpdb->get_results("SELECT state, COUNT(*) AS c, MIN(created_at) AS o FROM {$table} GROUP BY state");
@@ -663,8 +673,13 @@ final class BTL_Revalidator
     /** @return array{ok:bool,failed:array<int,string>,code:int,retry_after:int} */
     private static function send(array $tags): array
     {
-        if (!$tags || !self::is_configured()) {
-            return ['ok' => !$tags, 'failed' => $tags, 'code' => 0, 'retry_after' => 0];
+        if (!$tags) {
+            return ['ok' => true, 'failed' => [], 'code' => 0, 'retry_after' => 0];
+        }
+
+        if (!self::is_configured()) {
+            self::record_error(-1, 'NEXTJS_API_URL یا REVALIDATION_SECRET در wp-config.php تنظیم نشده است.');
+            return ['ok' => false, 'failed' => $tags, 'code' => 0, 'retry_after' => 0];
         }
 
         $response = wp_remote_post(NEXTJS_API_URL, [
@@ -678,19 +693,22 @@ final class BTL_Revalidator
         ]);
 
         if (is_wp_error($response)) {
+            self::record_error(0, $response->get_error_message());
             BTL_Helpers::logger('Revalidator: transport error — ' . $response->get_error_message());
             return ['ok' => false, 'failed' => $tags, 'code' => 0, 'retry_after' => 0];
         }
 
         $code = (int) wp_remote_retrieve_response_code($response);
         $body = wp_remote_retrieve_body($response);
+
         if ($code < 200 || $code >= 300) {
+            self::record_error($code, (string) $body);
             $decoded = json_decode($body, true);
             $failed = is_array($decoded['failed'] ?? null)
                 ? self::normalize_tags($decoded['failed'])
                 : $tags;
 
-            BTL_Helpers::logger(sprintf('Revalidator: HTTP %d — %s', $code, $body));
+            BTL_Helpers::logger(sprintf('Revalidator: HTTP %d — %s', $code, mb_substr((string) $body, 0, 300)));
             return [
                 'ok' => false,
                 'failed' => $failed,
@@ -699,11 +717,116 @@ final class BTL_Revalidator
             ];
         }
 
-        BTL_Helpers::logger('Revalidator: sent ' . count($tags) . ' tags successfully.');
+        update_option(self::LAST_OK_OPTION, time(), false);
+        delete_option(self::LAST_ERROR_OPTION);
+
         return ['ok' => true, 'failed' => [], 'code' => $code, 'retry_after' => 0];
     }
-}
 
+    private static function record_error(int $code, string $detail): void
+    {
+        $detail = mb_substr(trim(wp_strip_all_tags($detail)), 0, 200);
+        update_option(self::LAST_ERROR_OPTION, [
+            'at' => time(),
+            'code' => $code,
+            'message' => self::explain($code, $detail),
+            'detail' => $detail,
+        ], false);
+    }
+
+    private static function explain(int $code, string $detail): string
+    {
+        if ($code < 0) {
+            return $detail;
+        }
+        if ($code === 0) {
+            return 'ارتباط با سایت برقرار نشد' . ($detail !== '' ? ' (' . $detail . ')' : '') . ' — آدرس NEXTJS_API_URL و دسترسی شبکه سرور را بررسی کن.';
+        }
+        if ($code === 401) {
+            return 'کلید رد شد (۴۰۱): REVALIDATION_SECRET در wp-config.php با مقدار همان متغیر در env سایت Next یکی نیست.';
+        }
+        if ($code === 403) {
+            return 'درخواست توسط فایروال یا Cloudflare رد شد (۴۰۳): برای مسیر /api/revalidate قانون Allow بساز یا IP سرور وردپرس را مجاز کن.';
+        }
+        if ($code === 404) {
+            return 'آدرس اشتباه است (۴۰۴): NEXTJS_API_URL باید دقیقاً آدرس کامل /api/revalidate باشد.';
+        }
+        if ($code === 405 || ($code >= 300 && $code < 400)) {
+            return 'آدرس ریدایرکت می‌شود (کد ' . $code . '): آدرس نهایی را با https و دامنه درست و بدون ریدایرکت در NEXTJS_API_URL بگذار.';
+        }
+        if ($code === 413) {
+            return 'تعداد تگ‌ها در یک درخواست زیاد بود (۴۱۳).';
+        }
+        if ($code === 429) {
+            return 'سایت درخواست‌ها را موقتاً محدود کرد (۴۲۹)؛ خودکار دوباره تلاش می‌شود.';
+        }
+        if ($code >= 500) {
+            return 'خطای داخلی سایت Next (کد ' . $code . '): لاگ سرور Next را ببین.';
+        }
+
+        return 'پاسخ نامعتبر از سایت (کد ' . $code . ').';
+    }
+
+    public static function ping(): array
+    {
+        if (!self::is_configured()) {
+            return ['ok' => false, 'message' => 'NEXTJS_API_URL یا REVALIDATION_SECRET در wp-config.php تنظیم نشده است.'];
+        }
+
+        $result = self::send(['btl-connection-test']);
+        if (!empty($result['ok'])) {
+            return ['ok' => true, 'message' => 'اتصال به سایت برقرار است و کلید معتبر است.'];
+        }
+
+        $error = get_option(self::LAST_ERROR_OPTION, []);
+        return [
+            'ok' => false,
+            'message' => is_array($error) && !empty($error['message']) ? (string) $error['message'] : 'اتصال برقرار نشد.',
+        ];
+    }
+
+    public static function due_work(): bool
+    {
+        return self::is_configured() && self::has_pending();
+    }
+
+    public static function retry_failed(): int
+    {
+        global $wpdb;
+
+        if (!self::ensure_table()) {
+            return 0;
+        }
+
+        $now = time();
+        $count = (int) $wpdb->query($wpdb->prepare(
+            "UPDATE " . self::table() . "
+                SET state='pending', attempts=0, claim_token=NULL, lease_until=0, available_at=%d, updated_at=%d
+              WHERE state='failed'",
+            $now,
+            $now
+        ));
+
+        if ($count > 0) {
+            self::schedule_flush(5, true);
+        }
+
+        return $count;
+    }
+
+    public static function purge_failed(int $olderThanSeconds = 21600): int
+    {
+        global $wpdb;
+
+        if (!self::ensure_table()) {
+            return 0;
+        }
+
+        return (int) $wpdb->query($wpdb->prepare(
+            "DELETE FROM " . self::table() . " WHERE state='failed' AND updated_at < %d",
+            time() - max(60, $olderThanSeconds)
+        ));
+    }
 function btl_queue_revalidation(array $tags): void
 {
     BTL_Revalidator::queue($tags);

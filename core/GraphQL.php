@@ -578,7 +578,6 @@ final class BTL_GraphQL
                 'globalCommissionDiscountEndDate' => ['type' => 'String'],
                 'usdManualRate' => ['type' => 'String'],
                 'eurManualRate' => ['type' => 'String'],
-                'tryManualRate' => ['type' => 'String'],
                 'uahManualRate' => ['type' => 'String'],
                 'rateSyncIntervalHours' => ['type' => 'Int'],
             ],
@@ -601,7 +600,6 @@ final class BTL_GraphQL
                     'globalCommissionDiscountEndDate' => 'globalCommissionDiscountEndDate',
                     'usdManualRate' => 'USD',
                     'eurManualRate' => 'EUR',
-                    'tryManualRate' => 'TRY',
                     'uahManualRate' => 'UAH',
                     'rateSyncIntervalHours' => 'rateSyncIntervalHours',
                 ];

@@ -87,6 +87,7 @@ function btl_autoload_core_class(string $class): void
             'BTL_Payment_Exception' => 'PaymentGateway.php',
             'BTL_Payment_Gateway' => 'PaymentGateway.php',
             'BTL_Order_Retry' => 'OrderRetry.php',
+            'BTL_Pricing_Tick' => 'PricingTick.php',
         ];
     }
 
@@ -106,6 +107,7 @@ spl_autoload_register('btl_autoload_core_class');
 BTL_Migrations::boot();
 BTL_Otp::boot();
 BTL_Login_Throttle::boot();
+BTL_Pricing_Tick::boot();
 
 function btl_get_order_item_cached(int $itemId)
 {

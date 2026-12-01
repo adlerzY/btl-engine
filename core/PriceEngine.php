@@ -28,6 +28,25 @@ final class BTL_Price_Engine
         );
     }
 
+    private static array $stats = [];
+
+    public static function resetStats(): void
+    {
+        self::$stats = [];
+    }
+
+    public static function takeStats(): array
+    {
+        $stats = self::$stats;
+        self::$stats = [];
+        return $stats;
+    }
+
+    private static function stat(string $key): void
+    {
+        self::$stats[$key] = (self::$stats[$key] ?? 0) + 1;
+    }
+
     public static function handle_product_update(
         int $product_id
     ): void {
@@ -215,10 +234,13 @@ final class BTL_Price_Engine
         WC_Product $variation,
         array $rates
     ): bool {
+        self::stat('variations');
+
         $region = BTL_Region_Registry::fromVariation($variation);
         $currency = $region['currency'] ?? null;
 
         if ($region === null || $currency === null || trim((string)$currency) === '') {
+            self::stat('no_region');
             return false;
         }
 
@@ -226,10 +248,13 @@ final class BTL_Price_Engine
         $rate = isset($rates[$currency]) ? (float)$rates[$currency] : null;
         $base = self::priceValue($variation->get_meta('base_foreign_price'));
 
-        // Never erase a previously calculated price just because a currency rate
-        // is temporarily unavailable (for example, a partial API response).
         if ($base !== null && ($rate === null || $rate <= 0)) {
+            self::stat('no_rate');
             return false;
+        }
+
+        if ($base === null) {
+            self::stat('no_base');
         }
 
         $gameDiscount = self::effectiveVariationDiscount($variation, 'game', $base);
@@ -278,12 +303,13 @@ final class BTL_Price_Engine
 
         if ($dirty) {
             $variation->save();
+            self::stat('changed');
             return true;
         }
 
+        self::stat('unchanged');
         return false;
     }
-
     private static function foreignToToman(
         float $foreign,
         float $rate,

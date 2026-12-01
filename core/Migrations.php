@@ -140,7 +140,6 @@ final class BTL_Migrations
             'btl_global_commission_percent' => 'btl_global_commission_percent',
             'usd_to_toman_rate' => 'usd_manual_fallback_rate',
             'eur_to_toman_rate' => 'eur_manual_fallback_rate',
-            'try_to_toman_rate' => 'try_manual_fallback_rate',
             'uah_to_toman_rate' => 'uah_manual_fallback_rate',
             'rate_sync_interval_hours' => 'rate_sync_interval_hours',
         ];

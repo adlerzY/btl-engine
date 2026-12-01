@@ -19,11 +19,12 @@ final class BTL_Scheduler
     private const DEFAULT_BATCH_SIZE = 5;
     private const MAX_BATCH_SIZE = 10;
 
-    private const WATCHDOG_IDLE = 600; // 10 minutes without progress = stalled.
-    private const STEP_LEASE = 900;
+    private const WATCHDOG_IDLE = 300; // 10 minutes without progress = stalled.
+    private const STEP_LEASE = 120;
     private const MAX_RESUMES = 8;
 
     private static array $acfChanges = [];
+    private static bool $driven = false;
 
     public static function boot(): void
     {
@@ -265,7 +266,11 @@ final class BTL_Scheduler
             return;
         }
 
-        $deadline = microtime(true) + max(1, min(5, $maxSeconds));
+        $deadline = microtime(true) + max(1, min(25, $maxSeconds));
+        $pause = max(0, (int) apply_filters('btl_price_sync_pause_us', 100000));
+        $canFlushRuntime = function_exists('wp_cache_flush_runtime')
+            && function_exists('wp_cache_supports')
+            && wp_cache_supports('flush_runtime');
 
         while (true) {
             $lock = self::read_lock();
@@ -334,6 +339,13 @@ final class BTL_Scheduler
                 return;
             }
 
+            if ($pause > 0) {
+                usleep($pause);
+            }
+            if ($canFlushRuntime) {
+                wp_cache_flush_runtime();
+            }
+
             $offset = $next_offset;
         }
     }
@@ -361,7 +373,9 @@ final class BTL_Scheduler
             BTL_Invalidation::suspend();
         }
 
+        BTL_Price_Engine::resetStats();
         $changed_ids = [];
+        $samples = [];
 
         try {
             foreach ($products as $product_id) {
@@ -373,6 +387,7 @@ final class BTL_Scheduler
                     if ($errorCount !== null) {
                         $errorCount++;
                     }
+                    $samples[] = '#' . $product_id . ': ' . mb_substr($e->getMessage(), 0, 160);
                     BTL_Helpers::logger(sprintf(
                         'Scheduler: product %d failed: %s',
                         $product_id,
@@ -382,20 +397,21 @@ final class BTL_Scheduler
             }
         } finally {
             if ($has_invalidation) {
-                // Products WooCommerce touched indirectly (for example a variable
-                // parent resynced after a variation save) must be tagged too.
                 foreach (BTL_Invalidation::resume() as $deferred_id) {
                     $changed_ids[(int) $deferred_id] = true;
                 }
             }
         }
 
+        $stats = BTL_Price_Engine::takeStats();
+        if ($batchToken !== null && $batchToken !== '') {
+            self::bump_diag($batchToken, $stats, $samples);
+        }
+
         if (!$changed_ids) {
             return 0;
         }
 
-        // Never use the no-argument WooCommerce helper: it invalidates the whole
-        // product transient namespace. The ID form is the narrowest supported API.
         if (function_exists('wc_delete_product_transients')) {
             foreach (array_keys($changed_ids) as $changed_id) {
                 wc_delete_product_transients((int) $changed_id);
@@ -433,6 +449,45 @@ final class BTL_Scheduler
         return count($changed_ids);
     }
 
+    private static function bump_diag(string $token, array $stats, array $samples): void
+    {
+        if (!$stats && !$samples) {
+            return;
+        }
+
+        $key = self::state_key($token);
+        for ($attempt = 0; $attempt < 5; $attempt++) {
+            $state = get_option($key, null);
+            if (!is_array($state)) {
+                return;
+            }
+
+            $next = $state;
+            $merged = (array) ($state['stats'] ?? []);
+            foreach ($stats as $name => $count) {
+                $merged[$name] = (int) ($merged[$name] ?? 0) + (int) $count;
+            }
+            $next['stats'] = $merged;
+
+            if ($samples) {
+                $next['samples'] = array_slice(
+                    array_merge((array) ($state['samples'] ?? []), $samples),
+                    -5
+                );
+            }
+
+            if (self::compare_and_swap_option($key, $state, $next)) {
+                return;
+            }
+        }
+    }
+
+    public static function activeToken(): string
+    {
+        $lock = self::read_lock();
+        return $lock !== null ? (string) ($lock['token'] ?? '') : '';
+    }
+
     /**
      * Finds every published variable-product parent that has a published/private
      * variation. Currency filtering is intentionally left to Price_Engine::calculate().
@@ -441,18 +496,32 @@ final class BTL_Scheduler
     {
         global $wpdb;
 
+        $currencies = self::normalize_currencies($currencies);
+        $join = '';
+        $where = '';
+        $params = [];
+
+        if ($currencies) {
+            $placeholders = implode(',', array_fill(0, count($currencies), '%s'));
+            $join = "LEFT JOIN {$wpdb->postmeta} cur ON cur.post_id = v.ID AND cur.meta_key = '_btl_pricing_currency'";
+            $where = "AND (cur.meta_value IS NULL OR cur.meta_value = '' OR cur.meta_value IN ({$placeholders}))";
+            $params = $currencies;
+        }
+
         $sql = "SELECT DISTINCT v.post_parent
                 FROM {$wpdb->posts} v
                 INNER JOIN {$wpdb->posts} parent
                     ON parent.ID = v.post_parent
+                {$join}
                 WHERE v.post_type = 'product_variation'
                   AND v.post_status IN ('publish', 'private')
                   AND v.post_parent > 0
                   AND parent.post_type = 'product'
                   AND parent.post_status = 'publish'
+                  {$where}
                 ORDER BY v.post_parent ASC";
 
-        $raw = $wpdb->get_col($sql);
+        $raw = $params ? $wpdb->get_col($wpdb->prepare($sql, $params)) : $wpdb->get_col($sql);
         if (!$raw) {
             return [];
         }
@@ -884,6 +953,9 @@ final class BTL_Scheduler
 
     private static function queue_step(string $token, int $offset): void
     {
+        if (self::$driven) {
+            return;
+        }
         if (!function_exists('as_schedule_single_action')) {
             return;
         }
@@ -1067,11 +1139,11 @@ final class BTL_Scheduler
         $changed = $state !== null ? (int) ($state['changed'] ?? 0) : 0;
         $errors = $state !== null ? (int) ($state['errors'] ?? 0) : 0;
         $total = $state !== null ? (int) ($state['count'] ?? 0) : 0;
+        $stats = $state !== null ? (array) ($state['stats'] ?? []) : [];
+        $samples = $state !== null ? array_values((array) ($state['samples'] ?? [])) : [];
         $skipped = (int) ($lock['skipped'] ?? 0);
         $started = (int) ($lock['started'] ?? 0);
 
-        // Keep every product/category tag collected by successful chunks, then
-        // enqueue the complete set once the catalog pass has finished.
         self::queue_batch_revalidation($token);
 
         self::cleanup_storage($token);
@@ -1086,6 +1158,9 @@ final class BTL_Scheduler
             'changed' => $changed,
             'errors' => $errors,
             'skipped' => $skipped,
+            'stats' => $stats,
+            'samples' => $samples,
+            'abandoned' => $abandoned,
             'incomplete' => $abandoned || $skipped > 0 || $errors > 0,
         ], false);
 
@@ -1099,9 +1174,11 @@ final class BTL_Scheduler
     {
         $now = time();
         $last = get_option('btl_pricing_last_batch', []);
+        $revalidation = class_exists('BTL_Revalidator') ? BTL_Revalidator::stats() : [];
 
         $out = [
             'state' => 'idle',
+            'phase' => 'idle',
             'total' => 0,
             'offset' => 0,
             'percent' => 0,
@@ -1112,14 +1189,21 @@ final class BTL_Scheduler
             'errors' => 0,
             'resumes' => 0,
             'skipped' => 0,
+            'stats' => [],
+            'samples' => [],
             'pending' => self::read_pending_request() !== null,
             'cronDisabled' => defined('DISABLE_WP_CRON') && DISABLE_WP_CRON,
             'last' => is_array($last) ? $last : [],
-            'revalidation' => class_exists('BTL_Revalidator') ? BTL_Revalidator::stats() : [],
+            'revalidation' => $revalidation,
+            'runner' => class_exists('BTL_Pricing_Tick') ? BTL_Pricing_Tick::runnerStatus() : [],
         ];
 
         $lock = self::read_lock();
         if ($lock === null || empty($lock['token'])) {
+            $queued = (int) ($revalidation['pending'] ?? 0) + (int) ($revalidation['claimed'] ?? 0);
+            if (!empty($revalidation['configured']) && $queued > 0) {
+                $out['phase'] = 'publishing';
+            }
             return $out;
         }
 
@@ -1130,6 +1214,7 @@ final class BTL_Scheduler
         $elapsed = $started > 0 ? max(0, $now - $started) : 0;
 
         $out['state'] = self::lock_is_active($lock) ? 'running' : 'stale';
+        $out['phase'] = 'pricing';
         $out['total'] = $total;
         $out['offset'] = $offset;
         $out['percent'] = $total > 0 ? (int) floor(($offset / $total) * 100) : 0;
@@ -1142,46 +1227,50 @@ final class BTL_Scheduler
         $out['errors'] = (int) ($state['errors'] ?? 0);
         $out['resumes'] = (int) ($lock['resumes'] ?? 0);
         $out['skipped'] = (int) ($lock['skipped'] ?? 0);
+        $out['stats'] = (array) ($state['stats'] ?? []);
+        $out['samples'] = array_values((array) ($state['samples'] ?? []));
 
         return $out;
     }
 
     public static function drive(int $seconds = 3): array
     {
-        $seconds = max(1, min(3, $seconds));
+        $seconds = max(1, min(25, $seconds));
         $deadline = microtime(true) + $seconds;
         $recovered = false;
+        self::$driven = true;
 
-        while (microtime(true) < $deadline) {
-            $lock = self::read_lock();
+        try {
+            while (microtime(true) < $deadline) {
+                $lock = self::read_lock();
 
-            if ($lock === null || empty($lock['token'])) {
-                break;
-            }
-
-            if (!self::lock_is_active($lock)) {
-                if ($recovered) {
+                if ($lock === null || empty($lock['token'])) {
                     break;
                 }
-                $recovered = true;
-                self::schedule([]);
-                continue;
-            }
 
-            $remaining = max(1, (int) floor($deadline - microtime(true)));
-            self::process_step(
-                (string) $lock['token'],
-                (int) ($lock['offset'] ?? 0),
-                min(3, $remaining)
-            );
-            break;
+                if (!self::lock_is_active($lock)) {
+                    if ($recovered) {
+                        break;
+                    }
+                    $recovered = true;
+                    self::schedule([]);
+                    continue;
+                }
+
+                $remaining = max(1, (int) floor($deadline - microtime(true)));
+                self::process_step(
+                    (string) $lock['token'],
+                    (int) ($lock['offset'] ?? 0),
+                    $remaining
+                );
+                break;
+            }
+        } finally {
+            self::$driven = false;
         }
 
-        if (self::read_lock() === null && class_exists('BTL_Revalidator')) {
-            $stats = BTL_Revalidator::stats();
-            if (!empty($stats['configured']) && (int) ($stats['pending'] ?? 0) > 0) {
-                BTL_Revalidator::flush();
-            }
+        if (self::read_lock() === null && class_exists('BTL_Revalidator') && BTL_Revalidator::due_work()) {
+            BTL_Revalidator::flush();
         }
 
         return self::status();
