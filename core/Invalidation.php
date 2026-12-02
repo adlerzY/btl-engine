@@ -7,7 +7,7 @@ final class BTL_Invalidation
     public const SCOPE_CONTENT = 'content';
     public const SCOPE_PRICING = 'pricing';
 
-    private const LATEST_GRID_SIZE = 10;
+    private const LATEST_GRID_SIZE = 12;
     private const LATEST_CUTOFF_KEY = 'home_latest_cutoff';
 
     private static array $emittedTags = [];

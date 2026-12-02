@@ -277,7 +277,7 @@ final class BTL_Customer_Orders
         if (!$product || !$product->exists()) throw new GraphQL\Error\UserError('محصول انتخاب‌شده برای خرید در دسترس نیست.');
         if ($variationId > 0) {
             if (!$product instanceof WC_Product_Variation || (int)$product->get_parent_id() !== $productId) throw new GraphQL\Error\UserError('تنوع انتخاب‌شده متعلق به این محصول نیست.');
-            if (get_post_status($variationId) !== 'publish' || !$product->is_purchasable()) throw new GraphQL\Error\UserError('تنوع انتخاب‌شده برای خرید در دسترس نیست.');
+            if (get_post_status($variationId) !== 'publish') throw new GraphQL\Error\UserError('تنوع انتخاب‌شده برای خرید در دسترس نیست.');
         } elseif ($product->is_type('variation') || $product->is_type('variable')) throw new GraphQL\Error\UserError('تنوع محصول نامعتبر است.');
         if (get_post_status($variationId ? $product->get_parent_id() : $productId) !== 'publish') throw new GraphQL\Error\UserError('محصول انتخاب‌شده منتشر نشده است.');
 

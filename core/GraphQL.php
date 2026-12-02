@@ -1899,7 +1899,13 @@ final class BTL_GraphQL
         }
 
         $target = $regionCount > 0 ? $region : $global;
-        $picked = $target['direct'] ?? $target['gift'] ?? $target['code'] ?? null;
+        $picked = null;
+        foreach (['direct', 'gift', 'code'] as $method) {
+            $tier = $target[$method] ?? null;
+            if ($tier !== null && ($picked === null || $tier['price'] < $picked['price'])) {
+                $picked = $tier;
+            }
+        }
 
         $available = $hasRegionAttr
             ? $regionCount > 0 && ($target['hasDirectPrice'] || $target['hasGiftOrCode'])
@@ -1945,19 +1951,7 @@ final class BTL_GraphQL
                     continue;
                 }
 
-                $card = BTL_GraphQL::build_card($variation, $product);
-
-                if (!$variation->is_purchasable()) {
-                    $card['price'] = '';
-                    $card['regularPrice'] = '';
-                    $card['salePrice'] = '';
-                    $card['giftPrice'] = 'disabled';
-                    $card['giftRegularPrice'] = 'disabled';
-                    $card['codePrice'] = 'disabled';
-                    $card['codeRegularPrice'] = 'disabled';
-                }
-
-                $cards[] = $card;
+                $cards[] = BTL_GraphQL::build_card($variation, $product);
             }
 
             return $cards;

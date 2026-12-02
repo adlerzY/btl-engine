@@ -261,14 +261,14 @@ final class BTL_Order_Retry
 
             $variationId = (int) $item->get_variation_id();
             $parentId = $variationId ? (int) $product->get_parent_id() : (int) $item->get_product_id();
+            $delivery = sanitize_key((string) $item->get_meta('روش تحویل'));
 
             if (get_post_status($parentId) !== 'publish'
                 || ($variationId && get_post_status($variationId) !== 'publish')
-                || !$product->is_purchasable()) {
+                || ($delivery === 'direct' && !$product->is_purchasable())) {
                 throw new GraphQL\Error\UserError('یکی از اقلام این سفارش دیگر در دسترس نیست. سفارش را دوباره ثبت کنید.');
             }
 
-            $delivery = sanitize_key((string) $item->get_meta('روش تحویل'));
             $current = BTL_Price_Engine::resolveDeliveryPrice($product, $delivery);
             $quantity = max(1, (int) $item->get_quantity());
             $paid = (float) $item->get_total() / $quantity;
