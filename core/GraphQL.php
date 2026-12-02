@@ -92,6 +92,25 @@ final class BTL_GraphQL
 
         return $query_args;
     }
+        public static function include_slug_in_product_search($columns, $search = '', $query = null)
+    {
+        if (!function_exists('is_graphql_request') || !is_graphql_request()) {
+            return $columns;
+        }
+        if (!$query instanceof WP_Query) {
+            return $columns;
+        }
+
+        $postTypes = (array) $query->get('post_type');
+        if (!in_array('product', $postTypes, true)) {
+            return $columns;
+        }
+
+        $columns = (array) $columns;
+        $columns[] = 'post_name';
+
+        return array_values(array_unique($columns));
+    }
 
     private static function region_excluded_product_ids(string $regionSlug): array
     {

@@ -184,6 +184,8 @@ add_action('before_delete_post', ['BTL_GraphQL', 'invalidate_deleted_variation_r
 add_action('transition_post_status', ['BTL_GraphQL', 'invalidate_region_status_cache'], 21, 3);
 add_action('graphql_register_types', ['BTL_GraphQL', 'register'], 10);
 add_action('graphql_register_types', ['BTL_Order_Retry', 'register'], 11);
+add_action('graphql_register_types', ['BTL_Payment_Gateway', 'register_graphql'], 10);
+add_filter('post_search_columns', ['BTL_GraphQL', 'include_slug_in_product_search'], 10, 3);
 
 if (is_admin()) {
     BTL_Content_Matrix::boot();
