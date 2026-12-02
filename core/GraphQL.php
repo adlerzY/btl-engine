@@ -962,6 +962,17 @@ final class BTL_GraphQL
             'type'    => 'CategoryImageType',
             'resolve' => $category_image_resolver,
         ]);
+        register_graphql_field('ProductCategory', 'btlMenuOrder', [
+    'type' => 'Int',
+    'resolve' => static function ($term) {
+        $id = (int)($term->term_id ?? $term->databaseId ?? 0);
+        if (!$id) {
+            return null;
+        }
+        $raw = get_term_meta($id, 'order', true);
+        return $raw === '' || $raw === false ? null : (int)$raw;
+    },
+]);
 
         $banners_resolver = static function ($term) {
             $id = $term->term_id ?? $term->databaseId ?? null;

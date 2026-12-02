@@ -265,3 +265,10 @@ if (btl_is_admin_graphql_request()) {
     add_action('graphql_register_types', ['BTL_Admin_Users', 'register'], 13);
     add_action('graphql_register_types', ['BTL_Admin_Products', 'register'], 13);
 }
+foreach (['added_term_meta', 'updated_term_meta'] as $btlTermMetaHook) {
+    add_action($btlTermMetaHook, static function ($metaId, $termId, $metaKey): void {
+        if ($metaKey === 'order' && function_exists('btl_queue_revalidation')) {
+            btl_queue_revalidation(['header-data']);
+        }
+    }, 10, 3);
+}
