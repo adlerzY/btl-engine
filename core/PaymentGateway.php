@@ -751,6 +751,15 @@ final class BTL_Payment_Gateway
         }
 
         $outcome = self::verifyAndRecord($order, $provider, $trace);
+
+        if (in_array($outcome, ['unpaid', 'rejected'], true)) {
+            $fresh = wc_get_order($orderId);
+            if ($fresh instanceof WC_Order && !$fresh->is_paid()) {
+                $fresh->update_meta_data('_btl_pay_failed_at', (string) time());
+                $fresh->save_meta_data();
+            }
+        }
+
         if ($outcome === 'verified') {
             $fresh = wc_get_order($orderId);
             if ($fresh instanceof WC_Order && $fresh->is_paid()) return self::redirectResult('success', $orderId);

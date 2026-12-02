@@ -301,6 +301,8 @@ final class BTL_Order_Retry
 
     private static function openGateway(WC_Order $order): string
     {
+        $order->delete_meta_data('_btl_pay_failed_at');
+        $order->save_meta_data();
         $before = (string) $order->get_meta('_btl_pay_created_at');
         $stored = trim((string) $order->get_meta('_btl_pay_provider'));
         $attempts = [null];
@@ -392,7 +394,8 @@ final class BTL_Order_Retry
             }
 
             $createdAt = (int) $order->get_meta('_btl_pay_created_at');
-            if ($createdAt > 0 && (time() - $createdAt) < self::CANCEL_GUARD_SECONDS) {
+            $failedAt = (int) $order->get_meta('_btl_pay_failed_at');
+            if ($createdAt > 0 && $failedAt < $createdAt && (time() - $createdAt) < self::CANCEL_GUARD_SECONDS) {
                 throw new GraphQL\Error\UserError('به‌تازگی به درگاه پرداخت منتقل شده‌اید. اگر پرداخت را انجام نداده‌اید چند دقیقه بعد دوباره تلاش کنید.');
             }
 
