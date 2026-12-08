@@ -1,85 +1,97 @@
 <?php
 defined('ABSPATH') || exit;
 
-/**
- * Pattern notifications for payment and support-ticket events.
- * Pattern IDs are configured in wp-config.php; OTP keeps its existing settings.
- */
 final class BTL_Sms_Notifications
 {
     private const PAYMENT_CUSTOMER_PATTERN = 'NIRSMS_PAYMENT_CUSTOMER_PATTERN_CODE';
     private const PAYMENT_ADMIN_PATTERN = 'NIRSMS_PAYMENT_ADMIN_PATTERN_CODE';
     private const TICKET_REPLY_PATTERN = 'NIRSMS_TICKET_REPLY_PATTERN_CODE';
     private const TICKET_NEW_ADMIN_PATTERN = 'NIRSMS_TICKET_NEW_ADMIN_PATTERN_CODE';
+    private const PAYMENT_RETRY_DELAYS = [60, 300, 900];
 
     public static function boot(): void
     {
         add_action('woocommerce_payment_complete', [self::class, 'queuePayment'], 20, 1);
+        add_action('btl_payment_complete', [self::class, 'queuePayment'], 100, 1);
         add_action('added_post_meta', [self::class, 'onTicketCustomerMetaSaved'], 20, 4);
         add_action('btl_ticket_staff_reply_added', [self::class, 'queueTicketReply'], 10, 2);
 
-        add_action('btl_sms_send_payment', [self::class, 'sendPayment'], 10, 1);
+        add_action('btl_sms_send_payment', [self::class, 'sendPayment'], 10, 2);
         add_action('btl_sms_send_new_ticket', [self::class, 'sendNewTicket'], 10, 1);
         add_action('btl_sms_send_ticket_reply', [self::class, 'sendTicketReply'], 10, 2);
     }
 
     public static function queuePayment($orderId): void
     {
-        $orderId = (int) $orderId;
+        $orderId = (int)$orderId;
         if ($orderId > 0) {
-            self::enqueue('btl_sms_send_payment', [$orderId]);
+            self::enqueue('btl_sms_send_payment', [$orderId, 0]);
         }
     }
 
     public static function onTicketCustomerMetaSaved($metaId, $postId, $metaKey, $metaValue): void
     {
-        if ((string) $metaKey !== 'customer_id' || get_post_type((int) $postId) !== 'support_ticket') {
+        if ((string)$metaKey !== 'customer_id' || get_post_type((int)$postId) !== 'support_ticket') {
             return;
         }
 
-        self::enqueue('btl_sms_send_new_ticket', [(int) $postId]);
+        self::enqueue('btl_sms_send_new_ticket', [(int)$postId]);
     }
 
     public static function queueTicketReply($ticketId, $replyId): void
     {
-        $ticketId = (int) $ticketId;
-        $replyId = (int) $replyId;
+        $ticketId = (int)$ticketId;
+        $replyId = (int)$replyId;
         if ($ticketId > 0 && $replyId > 0) {
             self::enqueue('btl_sms_send_ticket_reply', [$ticketId, $replyId]);
         }
     }
 
-    public static function sendPayment($orderId): void
+    public static function sendPayment($orderId, $attempt = 0): void
     {
-        $order = wc_get_order((int) $orderId);
+        $orderId = (int)$orderId;
+        $attempt = max(0, (int)$attempt);
+        $order = wc_get_order($orderId);
+
         if (!$order instanceof WC_Order || !$order->is_paid()) {
             return;
         }
 
-        // Only orders verified by BTL's own payment flow should use these patterns.
         if (!$order->get_meta('_btl_pay_verified_at')) {
             return;
         }
 
         $orderNumber = self::textValue($order->get_order_number());
-        $amount = (string) max(0, (int) round((float) $order->get_total()));
-        $customerId = (int) $order->get_customer_id();
+        $amount = (string)max(0, (int)round((float)$order->get_total()));
+        $customerId = (int)$order->get_customer_id();
         $customerName = self::textValue($order->get_formatted_billing_full_name());
+
         if ($customerName === '' && $customerId > 0) {
             $user = get_userdata($customerId);
             $customerName = self::textValue($user ? $user->display_name : '');
         }
-        $customerPhone = self::customerPhone($customerId, (string) $order->get_billing_phone());
 
-        if (!$order->get_meta('_btl_sms_payment_customer_sent') && $customerPhone !== '') {
-            $sent = self::gateway()->sendPattern($customerPhone, self::patternCode(self::PAYMENT_CUSTOMER_PATTERN), [
-                'order_id' => $orderNumber,
-                'amount' => $amount,
-            ]);
+        $customerPhone = self::customerPhone($customerId, (string)$order->get_billing_phone());
+        $retryNeeded = false;
 
-            if ($sent) {
-                $order->update_meta_data('_btl_sms_payment_customer_sent', gmdate('c'));
-                $order->save();
+        if (!$order->get_meta('_btl_sms_payment_customer_sent')) {
+            if ($customerPhone === '') {
+                BTL_Helpers::logger('NirSMS: شماره مشتری برای رسید سفارش ' . $orderId . ' پیدا نشد.');
+            } else {
+                $patternCode = self::patternCode(self::PAYMENT_CUSTOMER_PATTERN);
+                if ($patternCode !== '') {
+                    $sent = self::gateway()->sendPattern($customerPhone, $patternCode, [
+                        'order_id' => $orderNumber,
+                        'amount' => $amount,
+                    ]);
+
+                    if ($sent) {
+                        $order->update_meta_data('_btl_sms_payment_customer_sent', gmdate('c'));
+                        $order->save();
+                    } else {
+                        $retryNeeded = true;
+                    }
+                }
             }
         }
 
@@ -88,7 +100,7 @@ final class BTL_Sms_Notifications
             $sentAdminPhones = [];
         }
 
-        self::sendToStaff(
+        $adminRetryNeeded = self::sendToStaff(
             self::PAYMENT_ADMIN_PATTERN,
             [
                 'order_id' => $orderNumber,
@@ -102,16 +114,20 @@ final class BTL_Sms_Notifications
                 $order->save();
             }
         );
+
+        if ($retryNeeded || $adminRetryNeeded) {
+            self::schedulePaymentRetry($orderId, $attempt + 1);
+        }
     }
 
     public static function sendNewTicket($ticketId): void
     {
-        $ticketId = (int) $ticketId;
+        $ticketId = (int)$ticketId;
         if ($ticketId < 1 || get_post_type($ticketId) !== 'support_ticket') {
             return;
         }
 
-        $customerId = (int) get_post_meta($ticketId, 'customer_id', true);
+        $customerId = (int)get_post_meta($ticketId, 'customer_id', true);
         $customer = $customerId > 0 ? get_userdata($customerId) : false;
         $customerName = self::textValue($customer ? $customer->display_name : 'مشتری');
         $customerPhone = self::customerPhone($customerId, '', $ticketId);
@@ -124,7 +140,7 @@ final class BTL_Sms_Notifications
         self::sendToStaff(
             self::TICKET_NEW_ADMIN_PATTERN,
             [
-                'ticket_id' => (string) $ticketId,
+                'ticket_id' => (string)$ticketId,
                 'subject' => self::textValue(get_the_title($ticketId)),
                 'customer' => $customerName !== '' ? $customerName : 'مشتری',
                 'phone' => $customerPhone !== '' ? $customerPhone : 'ثبت نشده',
@@ -138,8 +154,8 @@ final class BTL_Sms_Notifications
 
     public static function sendTicketReply($ticketId, $replyId): void
     {
-        $ticketId = (int) $ticketId;
-        $replyId = (int) $replyId;
+        $ticketId = (int)$ticketId;
+        $replyId = (int)$replyId;
         if ($ticketId < 1 || $replyId < 1 || get_post_type($ticketId) !== 'support_ticket') {
             return;
         }
@@ -149,7 +165,7 @@ final class BTL_Sms_Notifications
             return;
         }
 
-        $customerId = (int) get_post_meta($ticketId, 'customer_id', true);
+        $customerId = (int)get_post_meta($ticketId, 'customer_id', true);
         $phone = self::customerPhone($customerId, '', $ticketId);
         if ($phone === '') {
             BTL_Helpers::logger('NirSMS: شماره مشتری برای پاسخ تیکت ' . $ticketId . ' پیدا نشد.');
@@ -157,7 +173,7 @@ final class BTL_Sms_Notifications
         }
 
         $sent = self::gateway()->sendPattern($phone, self::patternCode(self::TICKET_REPLY_PATTERN), [
-            'ticket_id' => (string) $ticketId,
+            'ticket_id' => (string)$ticketId,
             'subject' => self::textValue(get_the_title($ticketId)),
         ]);
 
@@ -171,10 +187,10 @@ final class BTL_Sms_Notifications
         array $params,
         array $alreadySent,
         callable $saveSent
-    ): void {
+    ): bool {
         $patternCode = self::patternCode($patternConstant);
         if ($patternCode === '') {
-            return;
+            return false;
         }
 
         $alreadySent = array_values(array_filter(array_map('strval', $alreadySent)));
@@ -183,9 +199,10 @@ final class BTL_Sms_Notifications
 
         if (!$staffPhones) {
             BTL_Helpers::logger('NirSMS: هیچ شماره موبایل معتبری برای مدیران/پشتیبانی ثبت نشده است.');
-            return;
+            return false;
         }
 
+        $retryNeeded = false;
         foreach ($staffPhones as $phone) {
             $phoneHash = hash('sha256', $phone);
             if (in_array($phoneHash, $alreadySent, true)) {
@@ -195,33 +212,40 @@ final class BTL_Sms_Notifications
             if ($gateway->sendPattern($phone, $patternCode, $params)) {
                 $alreadySent[] = $phoneHash;
                 $saveSent($alreadySent);
+            } else {
+                $retryNeeded = true;
             }
         }
+
+        return $retryNeeded;
     }
 
     private static function staffPhones(): array
     {
-        if (!defined('NIRSMS_ADMIN_RECIPIENTS')) {
-            return [];
-        }
-
-        $configuredPhones = constant('NIRSMS_ADMIN_RECIPIENTS');
-
-        if (!is_array($configuredPhones)) {
-            return [];
-        }
-
         $phones = [];
 
-        foreach ($configuredPhones as $rawPhone) {
-            if (!is_scalar($rawPhone)) {
-                continue;
+        if (defined('NIRSMS_ADMIN_RECIPIENTS')) {
+            $configured = constant('NIRSMS_ADMIN_RECIPIENTS');
+            $configuredPhones = is_array($configured)
+                ? $configured
+                : (is_scalar($configured) ? preg_split('/[,;\r\n]+/', (string)$configured) : []);
+
+            foreach ($configuredPhones ?: [] as $rawPhone) {
+                if (!is_scalar($rawPhone)) continue;
+                $phone = self::normalizePhone((string)$rawPhone);
+                if ($phone !== '') $phones[$phone] = $phone;
             }
+        }
 
-            $phone = self::normalizePhone((string) $rawPhone);
+        if (class_exists('BTL_Admin_Permissions')) {
+            foreach (BTL_Admin_Permissions::staffUserIds() as $userId) {
+                $rawPhone = (string)get_user_meta((int)$userId, 'btl_phone', true);
+                if ($rawPhone === '') {
+                    $rawPhone = (string)get_user_meta((int)$userId, 'billing_phone', true);
+                }
 
-            if ($phone !== '') {
-                $phones[$phone] = $phone;
+                $phone = self::normalizePhone($rawPhone);
+                if ($phone !== '') $phones[$phone] = $phone;
             }
         }
 
@@ -236,19 +260,18 @@ final class BTL_Sms_Notifications
         }
 
         if ($userId > 0) {
-            $phone = self::normalizePhone((string) get_user_meta($userId, 'btl_phone', true));
+            $phone = self::normalizePhone((string)get_user_meta($userId, 'btl_phone', true));
             if ($phone !== '') {
                 return $phone;
             }
         }
 
         if ($ticketId > 0) {
-            // Last fallback for tickets linked to an order with a billing phone.
-            $linkedOrderId = (int) get_post_meta($ticketId, 'linked_order_id', true);
+            $linkedOrderId = (int)get_post_meta($ticketId, 'linked_order_id', true);
             if ($linkedOrderId > 0) {
                 $order = wc_get_order($linkedOrderId);
                 if ($order instanceof WC_Order) {
-                    return self::normalizePhone((string) $order->get_billing_phone());
+                    return self::normalizePhone((string)$order->get_billing_phone());
                 }
             }
         }
@@ -259,9 +282,7 @@ final class BTL_Sms_Notifications
     private static function normalizePhone(string $phone): string
     {
         $phone = trim($phone);
-        if ($phone === '') {
-            return '';
-        }
+        if ($phone === '') return '';
 
         if (class_exists('BTL_Phone_Auth')) {
             $normalized = BTL_Phone_Auth::normalizePhone($phone);
@@ -283,7 +304,7 @@ final class BTL_Sms_Notifications
 
     private static function patternCode(string $constant): string
     {
-        $code = defined($constant) ? trim((string) constant($constant)) : '';
+        $code = defined($constant) ? trim((string)constant($constant)) : '';
         if ($code === '') {
             BTL_Helpers::logger('NirSMS: ثابت ' . $constant . ' در wp-config.php تعریف نشده است.');
         }
@@ -292,7 +313,7 @@ final class BTL_Sms_Notifications
 
     private static function textValue($value, int $maxLength = 40): string
     {
-        $value = trim(sanitize_text_field(wp_strip_all_tags((string) $value)));
+        $value = trim(sanitize_text_field(wp_strip_all_tags((string)$value)));
         if (function_exists('mb_substr')) {
             return mb_substr($value, 0, $maxLength, 'UTF-8');
         }
@@ -306,13 +327,45 @@ final class BTL_Sms_Notifications
 
     private static function enqueue(string $hook, array $args): void
     {
-        if (function_exists('as_enqueue_async_action')) {
-            as_enqueue_async_action($hook, $args, 'btl', true);
+        if (function_exists('as_has_scheduled_action') && as_has_scheduled_action($hook, $args, 'btl')) {
             return;
+        }
+
+        if (function_exists('as_enqueue_async_action')) {
+            $actionId = as_enqueue_async_action($hook, $args, 'btl', true);
+            if ($actionId) return;
         }
 
         if (!wp_next_scheduled($hook, $args)) {
             wp_schedule_single_event(time() + 5, $hook, $args);
+        }
+    }
+
+    private static function schedulePaymentRetry(int $orderId, int $attempt): void
+    {
+        if ($orderId < 1) return;
+
+        if (!isset(self::PAYMENT_RETRY_DELAYS[$attempt - 1])) {
+            BTL_Helpers::logger('NirSMS: retry limit reached for payment order ' . $orderId . '.');
+            return;
+        }
+
+        $args = [$orderId, $attempt];
+        if (function_exists('as_has_scheduled_action') && as_has_scheduled_action('btl_sms_send_payment', $args, 'btl')) {
+            return;
+        }
+        if (wp_next_scheduled('btl_sms_send_payment', $args)) {
+            return;
+        }
+
+        $when = time() + self::PAYMENT_RETRY_DELAYS[$attempt - 1];
+        if (function_exists('as_schedule_single_action')) {
+            $actionId = as_schedule_single_action($when, 'btl_sms_send_payment', $args, 'btl', true);
+            if ($actionId) return;
+        }
+
+        if (!wp_next_scheduled('btl_sms_send_payment', $args)) {
+            wp_schedule_single_event($when, 'btl_sms_send_payment', $args);
         }
     }
 }

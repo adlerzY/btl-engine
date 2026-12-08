@@ -154,7 +154,7 @@ final class BTL_Admin_Orders
                     return 0;
                 }
 
-                return (int) BTL_Cache::remember('admin_processing_orders_count', static function (): int {
+                return (int)BTL_Cache::remember('admin_processing_orders_count', static function (): int {
                     $result = wc_get_orders([
                         'status' => ['processing'],
                         'limit' => 1,
@@ -273,7 +273,7 @@ final class BTL_Admin_Orders
                 }
                 BTL_Admin_Audit::record(get_current_user_id(), 'ORDER_FULFILLMENT', 'order_item', $itemId, 'success', ['order_id' => (int)$order->get_id(), 'from' => $previous, 'to' => $status]);
 
-                if ($status === 'completed' && $previous !== 'completed' && ! $item->get_meta('_btl_completion_notification_sent', true)) {
+                if ($status === 'completed' && $previous !== 'completed' && !$item->get_meta('_btl_completion_notification_sent', true)) {
                     $item->update_meta_data('_btl_completion_notification_sent', gmdate('c'));
                     $item->save();
                     $customerId = (int)$order->get_customer_id();
@@ -303,10 +303,13 @@ final class BTL_Admin_Orders
                 if (!$order || !$item instanceof WC_Order_Item_Product) {
                     throw new GraphQL\Error\UserError('آیتم سفارش یافت نشد.');
                 }
+
+                BTL_Order_Security_Hooks::encrypt_secure_meta($itemId, $item, $orderId);
+
                 if (!in_array(sanitize_key((string)$item->get_meta('روش تحویل')), ['direct', 'gift'], true)) {
                     throw new GraphQL\Error\UserError('این آیتم اطلاعات ورود ندارد.');
                 }
-                if (!$order->is_paid()) {
+                if (!self::isPaymentVerified($order)) {
                     throw new GraphQL\Error\UserError('سفارش هنوز پرداخت نشده است.');
                 }
 
@@ -407,6 +410,11 @@ final class BTL_Admin_Orders
         }
     }
 
+    private static function isPaymentVerified(WC_Order $order): bool
+    {
+        return $order->is_paid() || trim((string)$order->get_meta('_btl_pay_verified_trace')) !== '';
+    }
+
     public static function payloadForExternal(WC_Order $order, ?array $cdkeyCounts = null): array
     {
         return self::orderPayload($order, false, $cdkeyCounts);
@@ -419,6 +427,15 @@ final class BTL_Admin_Orders
         $anyProgress = false;
         $customerId = (int)$order->get_customer_id();
         $cdkeyCounts ??= BTL_Secure_Fields::countsByOrder((int)$order->get_id(), 'cdkey');
+
+        if ($detail) {
+            foreach ($order->get_items('line_item') as $legacyItemId => $legacyItem) {
+                if ($legacyItem instanceof WC_Order_Item_Product) {
+                    BTL_Order_Security_Hooks::encrypt_secure_meta((int)$legacyItemId, $legacyItem, (int)$order->get_id());
+                }
+            }
+        }
+
         $credentialTypes = $detail ? BTL_Secure_Fields::credentialTypesByOrder((int)$order->get_id()) : [];
 
         foreach ($order->get_items('line_item') as $itemId => $item) {
@@ -475,7 +492,7 @@ final class BTL_Admin_Orders
             'databaseId' => (int)$order->get_id(),
             'orderNumber' => (string)$order->get_order_number(),
             'status' => (string)$order->get_status(),
-            'paymentStatus' => $order->is_paid() ? 'paid' : 'unpaid',
+            'paymentStatus' => self::isPaymentVerified($order) ? 'paid' : 'unpaid',
             'fulfillmentStatus' => !$items ? 'completed' : ($allCompleted ? 'completed' : ($anyProgress ? 'processing' : 'queued')),
             'total' => (string)$order->get_total(),
             'currency' => (string)$order->get_currency(),
