@@ -741,10 +741,12 @@ final class BTL_Payment_Gateway
             $knownTrace = self::verifiedTrace($order);
             if ($knownTrace !== '' && hash_equals($knownTrace, $trace)) {
                 self::queueCompletion($orderId);
+                self::completeImmediately($orderId, 'callback');
                 return self::redirectResult('success', $orderId);
             }
             if ($knownTrace === '' && self::isLegacyPaidTrace($order, $provider, $trace)) {
                 self::markLegacyPaidTrace($order, $trace);
+                self::completeImmediately($orderId, 'callback-legacy');
                 return self::redirectResult('success', $orderId);
             }
         }
@@ -760,11 +762,7 @@ final class BTL_Payment_Gateway
         }
 
         if ($outcome === 'verified') {
-            try {
-                self::run_complete($orderId, 0);
-            } catch (Throwable $e) {
-                BTL_Helpers::logger('Payment sync completion failed for order ' . $orderId . ': ' . $e->getMessage());
-            }
+            self::completeImmediately($orderId, 'callback');
 
             $fresh = wc_get_order($orderId);
             if ($fresh instanceof WC_Order && $fresh->is_paid()) return self::redirectResult('success', $orderId);
@@ -884,6 +882,19 @@ final class BTL_Payment_Gateway
         // Keep the backup retry aligned with the first retry delay. A later
         // 120-second entry with identical arguments would block the 30-second retry.
         self::scheduleSingle(self::HOOK_COMPLETE, [$orderId, 1], self::COMPLETE_DELAYS[0]);
+    }
+
+    private static function completeImmediately(int $orderId, string $context): void
+    {
+        if ($orderId < 1) return;
+
+        try {
+            self::run_complete($orderId, 0);
+        } catch (Throwable $e) {
+            BTL_Helpers::logger(
+                'Payment ' . $context . ' completion failed for order ' . $orderId . ': ' . $e->getMessage()
+            );
+        }
     }
 
     private static function retryCompletion(WC_Order $order, int $attempt): void
@@ -1045,9 +1056,14 @@ final class BTL_Payment_Gateway
 
         $knownTrace = self::verifiedTrace($order);
         if ($order->is_paid()) {
-            if ($knownTrace !== '' && hash_equals($knownTrace, $trace)) return;
+            if ($knownTrace !== '' && hash_equals($knownTrace, $trace)) {
+                self::queueCompletion($orderId);
+                self::completeImmediately($orderId, 'reconcile');
+                return;
+            }
             if ($knownTrace === '' && self::isLegacyPaidTrace($order, $provider, $trace)) {
                 self::markLegacyPaidTrace($order, $trace);
+                self::completeImmediately($orderId, 'reconcile-legacy');
                 return;
             }
         }
@@ -1055,11 +1071,7 @@ final class BTL_Payment_Gateway
 
         $outcome = self::verifyAndRecord($order, $provider, $trace);
         if ($outcome === 'verified') {
-            try {
-                self::run_complete($orderId, 0);
-            } catch (Throwable $e) {
-                BTL_Helpers::logger('Payment reconcile completion failed for order ' . $orderId . ': ' . $e->getMessage());
-            }
+            self::completeImmediately($orderId, 'reconcile');
             return;
         }
         if (in_array($outcome, ['duplicate', 'rejected'], true)) return;
