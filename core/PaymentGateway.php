@@ -1036,6 +1036,17 @@ final class BTL_Payment_Gateway
         }
     }
 
+    private static function hasPendingCodeKeys(WC_Order $order): bool
+    {
+        foreach ($order->get_items('line_item') as $itemId => $item) {
+            if ($item->get_meta('روش تحویل') !== 'code') continue;
+            if (!class_exists('BTL_Secure_Fields')) return true;
+            $needed = max(1, (int) $item->get_quantity());
+            if (BTL_Secure_Fields::countByOrderItem((int) $order->get_id(), (int) $itemId, 'cdkey') < $needed) return true;
+        }
+        return false;
+    }
+
     private static function ensureCodeKeysAssigned(WC_Order $order): bool
     {
         foreach ($order->get_items('line_item') as $itemId => $item) {
@@ -1100,9 +1111,14 @@ final class BTL_Payment_Gateway
         if (!$order instanceof WC_Order) return;
 
         $trace = self::verifiedTrace($order);
-        if ($trace === '' || in_array(self::state($order), ['review', 'completed'], true)) return;
+        $paymentState = self::state($order);
+        if ($trace === '' || $paymentState === 'completed') return;
 
         $status = $order->get_status();
+        if ($paymentState === 'review'
+            && (!in_array($status, ['processing', 'completed'], true) || !self::hasPendingCodeKeys($order))) {
+            return;
+        }
         if (!in_array($status, self::COMPLETABLE_STATUSES, true)) {
             self::flagForReview($order, 'وضعیت سفارش (' . $status . ') اجازه تکمیل خودکار نمی‌دهد.');
             return;
@@ -1117,8 +1133,12 @@ final class BTL_Payment_Gateway
 
         try {
             $order = wc_get_order($orderId);
-            if (!$order instanceof WC_Order || self::state($order) === 'review') return;
+            if (!$order instanceof WC_Order || self::state($order) === 'completed') return;
             $status = $order->get_status();
+            if (self::state($order) === 'review'
+                && (!in_array($status, ['processing', 'completed'], true) || !self::hasPendingCodeKeys($order))) {
+                return;
+            }
             if (!in_array($status, self::COMPLETABLE_STATUSES, true)) {
                 self::flagForReview($order, 'وضعیت سفارش (' . $status . ') اجازه تکمیل خودکار نمی‌دهد.');
                 return;
@@ -1142,7 +1162,12 @@ final class BTL_Payment_Gateway
             }
 
             if (!self::ensureCodeKeysAssigned($order)) {
-                self::flagForReview($order, 'اختصاص کامل CD Keyهای سفارش پس از پرداخت انجام نشد.');
+                BTL_Helpers::logger(sprintf(
+                    'Payment code assignment incomplete for order %d; retry %d queued.',
+                    $orderId,
+                    $attempt + 1
+                ));
+                self::retryCompletion($order, $attempt);
                 return;
             }
 
@@ -1178,7 +1203,7 @@ final class BTL_Payment_Gateway
                     if (self::ensureCodeKeysAssigned($fresh)) {
                         self::setState($fresh, 'completed');
                     } else {
-                        self::flagForReview($fresh, 'اختصاص CD Key پس از ثبت پرداخت کامل نشد.');
+                        self::retryCompletion($fresh, $attempt);
                     }
                 } catch (Throwable $recoveryError) {
                     BTL_Helpers::logger(sprintf('Payment delivery recovery failed for order %d: %s', $orderId, $recoveryError->getMessage()));
