@@ -895,6 +895,12 @@ final class BTL_Payment_Gateway
                 'Payment ' . $context . ' completion failed for order ' . $orderId . ': ' . $e->getMessage()
             );
         }
+
+        // Queue SMS immediately; SmsNotifications dispatches it after the
+        // callback response and keeps Action Scheduler as the retry/fallback path.
+        if (class_exists('BTL_Sms_Notifications') && is_callable(['BTL_Sms_Notifications', 'queuePayment'])) {
+            BTL_Sms_Notifications::queuePayment($orderId);
+        }
     }
 
     private static function retryCompletion(WC_Order $order, int $attempt): void
