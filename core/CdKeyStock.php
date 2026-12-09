@@ -253,6 +253,9 @@ final class BTL_CdKey_Stock
         if (class_exists('BTL_GraphQL')) {
             BTL_GraphQL::invalidate_archive_pricing($productId);
         }
+        if (class_exists('BTL_Invalidation')) {
+            BTL_Invalidation::queueProduct($productId, BTL_Invalidation::SCOPE_PRICING);
+        }
     }
 
     public static function reserveForOrder(int $orderId, array $requirements, string $token): bool

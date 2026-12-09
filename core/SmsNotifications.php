@@ -9,6 +9,9 @@ final class BTL_Sms_Notifications
     private const TICKET_NEW_ADMIN_PATTERN = 'NIRSMS_TICKET_NEW_ADMIN_PATTERN_CODE';
     private const PAYMENT_RETRY_DELAYS = [60, 300, 900];
 
+    private static array $immediate = [];
+    private static bool $shutdownRegistered = false;
+
     public static function boot(): void
     {
         add_action('woocommerce_payment_complete', [self::class, 'queuePayment'], 20, 1);
@@ -16,9 +19,9 @@ final class BTL_Sms_Notifications
         add_action('added_post_meta', [self::class, 'onTicketCustomerMetaSaved'], 20, 4);
         add_action('btl_ticket_staff_reply_added', [self::class, 'queueTicketReply'], 10, 2);
 
-        add_action('btl_sms_send_payment', [self::class, 'sendPayment'], 10, 2);
-        add_action('btl_sms_send_new_ticket', [self::class, 'sendNewTicket'], 10, 1);
-        add_action('btl_sms_send_ticket_reply', [self::class, 'sendTicketReply'], 10, 2);
+        add_action('btl_sms_send_payment', [self::class, 'dispatchPayment'], 10, 2);
+        add_action('btl_sms_send_new_ticket', [self::class, 'dispatchNewTicket'], 10, 1);
+        add_action('btl_sms_send_ticket_reply', [self::class, 'dispatchTicketReply'], 10, 2);
     }
 
     public static function queuePayment($orderId): void
@@ -45,6 +48,88 @@ final class BTL_Sms_Notifications
         if ($ticketId > 0 && $replyId > 0) {
             self::enqueue('btl_sms_send_ticket_reply', [$ticketId, $replyId]);
         }
+    }
+
+    private static function dispatchOnce(string $identity, callable $callback): void
+    {
+        global $wpdb;
+
+        $lockName = 'btl_sms_dispatch_' . md5($identity);
+        $lockValue = wp_generate_uuid4() . ':' . (time() + 180);
+
+        if (!add_option($lockName, $lockValue, '', 'no')) {
+            $existing = (string)$wpdb->get_var($wpdb->prepare(
+                "SELECT option_value FROM {$wpdb->options} WHERE option_name=%s LIMIT 1",
+                $lockName
+            ));
+
+            $parts = explode(':', $existing, 2);
+            $expires = isset($parts[1]) ? (int)$parts[1] : 0;
+            if ($existing === '' || $expires > time()) {
+                return;
+            }
+
+            $deleted = $wpdb->query($wpdb->prepare(
+                "DELETE FROM {$wpdb->options} WHERE option_name=%s AND option_value=%s",
+                $lockName,
+                $existing
+            ));
+
+            if ((int)$deleted !== 1) {
+                return;
+            }
+
+            wp_cache_delete($lockName, 'options');
+            wp_cache_delete('notoptions', 'options');
+
+            if (!add_option($lockName, $lockValue, '', 'no')) {
+                return;
+            }
+        }
+
+        try {
+            $callback();
+        } finally {
+            $wpdb->query($wpdb->prepare(
+                "DELETE FROM {$wpdb->options} WHERE option_name=%s AND option_value=%s",
+                $lockName,
+                $lockValue
+            ));
+            wp_cache_delete($lockName, 'options');
+            wp_cache_delete('notoptions', 'options');
+        }
+    }
+
+    public static function dispatchPayment($orderId, $attempt = 0): void
+    {
+        $orderId = (int)$orderId;
+        $attempt = max(0, (int)$attempt);
+        if ($orderId < 1) return;
+
+        self::dispatchOnce('payment:' . $orderId, static function () use ($orderId, $attempt): void {
+            self::sendPayment($orderId, $attempt);
+        });
+    }
+
+    public static function dispatchNewTicket($ticketId): void
+    {
+        $ticketId = (int)$ticketId;
+        if ($ticketId < 1) return;
+
+        self::dispatchOnce('ticket-new:' . $ticketId, static function () use ($ticketId): void {
+            self::sendNewTicket($ticketId);
+        });
+    }
+
+    public static function dispatchTicketReply($ticketId, $replyId): void
+    {
+        $ticketId = (int)$ticketId;
+        $replyId = (int)$replyId;
+        if ($ticketId < 1 || $replyId < 1) return;
+
+        self::dispatchOnce('ticket-reply:' . $ticketId . ':' . $replyId, static function () use ($ticketId, $replyId): void {
+            self::sendTicketReply($ticketId, $replyId);
+        });
     }
 
     public static function sendPayment($orderId, $attempt = 0): void
@@ -327,17 +412,35 @@ final class BTL_Sms_Notifications
 
     private static function enqueue(string $hook, array $args): void
     {
-        if (function_exists('as_has_scheduled_action') && as_has_scheduled_action($hook, $args, 'btl')) {
-            return;
-        }
-
         if (function_exists('as_enqueue_async_action')) {
-            $actionId = as_enqueue_async_action($hook, $args, 'btl', true);
-            if ($actionId) return;
+            as_enqueue_async_action($hook, $args, 'btl', true);
+        } elseif (!wp_next_scheduled($hook, $args)) {
+            wp_schedule_single_event(time() + 5, $hook, $args);
         }
 
-        if (!wp_next_scheduled($hook, $args)) {
-            wp_schedule_single_event(time() + 5, $hook, $args);
+        self::$immediate[] = [$hook, $args];
+
+        if (!self::$shutdownRegistered) {
+            self::$shutdownRegistered = true;
+            add_action('shutdown', [self::class, 'flushImmediate'], 99);
+        }
+    }
+
+    public static function flushImmediate(): void
+    {
+        if (function_exists('fastcgi_finish_request')) {
+            fastcgi_finish_request();
+        }
+
+        $queue = self::$immediate;
+        self::$immediate = [];
+
+        foreach ($queue as [$hook, $args]) {
+            try {
+                do_action($hook, ...$args);
+            } catch (Throwable $e) {
+                BTL_Helpers::logger('SmsNotifications immediate dispatch failed: ' . $e->getMessage());
+            }
         }
     }
 

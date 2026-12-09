@@ -617,7 +617,6 @@ final class BTL_Payment_Gateway
 
         $preferred = $requested ?? ($storedProvider !== '' ? $storedProvider : null);
         $providers = $preferred !== null ? [self::resolve($preferred)] : self::orderedProviders();
-
         if (!$providers) {
             BTL_Helpers::logger('Payment: no enabled provider (check BTL_PAYMENT_GATEWAYS / merchant constants in wp-config.php before wp-settings.php) order ' . (int) $order->get_id());
             throw new BTL_Payment_Exception('payment_gateway_unavailable');
@@ -761,6 +760,12 @@ final class BTL_Payment_Gateway
         }
 
         if ($outcome === 'verified') {
+            try {
+                self::run_complete($orderId, 0);
+            } catch (Throwable $e) {
+                BTL_Helpers::logger('Payment sync completion failed for order ' . $orderId . ': ' . $e->getMessage());
+            }
+
             $fresh = wc_get_order($orderId);
             if ($fresh instanceof WC_Order && $fresh->is_paid()) return self::redirectResult('success', $orderId);
             return self::redirectResult('processing', $orderId);
@@ -914,7 +919,7 @@ final class BTL_Payment_Gateway
         $order->update_meta_data(self::META_RECONCILE_ALERTED, 'yes');
         $order->add_order_note('⚠️ وضعیت پرداخت از درگاه به دلیل خطای ارتباطی قابل تعیین نشد. سفارش لغو یا تکمیل خودکار نمی‌شود و نیاز به بررسی دارد.');
         $order->save();
-        self::notifyStaff($order, 'بررسی وضعیت پرداخت ناموفق بود', 'وضعیت پرداخت سفارش #' . $order->get_order_number() . ' پس از چند تلاش قابل تعیین نشد.');
+        self::notifyStaff($order, 'بررسی وضعیت پرداخت ناموفق بود', 'وضعیت پرداخت سفارش #' . $order->get_order_number() . ' پس از چند تلاش قابل تعیین نبود.');
     }
 
     private static function isTransientResult(array $result): bool
@@ -1049,7 +1054,15 @@ final class BTL_Payment_Gateway
         if (self::state($order) === 'review' && $knownTrace !== '' && hash_equals($knownTrace, $trace)) return;
 
         $outcome = self::verifyAndRecord($order, $provider, $trace);
-        if (in_array($outcome, ['verified', 'duplicate', 'rejected'], true)) return;
+        if ($outcome === 'verified') {
+            try {
+                self::run_complete($orderId, 0);
+            } catch (Throwable $e) {
+                BTL_Helpers::logger('Payment reconcile completion failed for order ' . $orderId . ': ' . $e->getMessage());
+            }
+            return;
+        }
+        if (in_array($outcome, ['duplicate', 'rejected'], true)) return;
 
         if (isset(self::RECONCILE_DELAYS[$attempt + 1])) {
             self::scheduleReconcile($orderId, $provider->id(), $trace, $attempt + 1);
