@@ -197,6 +197,7 @@ final class BTL_Customer_Orders
             $order = wc_create_order(['customer_id'=>$userId, 'created_via'=>'btl_graphql']);
             if (is_wp_error($order) || !$order instanceof WC_Order) throw new RuntimeException('order_create_failed');
             $orderId = (int)$order->get_id();
+            self::applyBilling($order, $userId);
             if ($requestId) self::attachOrder($requestId, $orderId, $reservationToken);
             $requirements = [];
             foreach ($validated as $line) {
@@ -244,6 +245,19 @@ final class BTL_Customer_Orders
             BTL_Helpers::logger("CustomerOrders: checkout failed for order {$orderId}");
             throw new GraphQL\Error\UserError('ثبت سفارش کامل نشد. لطفاً دوباره تلاش کنید.');
         }
+    }
+        private static function applyBilling(WC_Order $order, int $userId): void
+    {
+        $user = get_userdata($userId);
+        if (!$user instanceof WP_User) return;
+
+        $name = trim((string)$user->display_name);
+        $email = trim((string)$user->user_email);
+        $phone = trim((string)get_user_meta($userId, 'btl_phone', true));
+
+        if ($name !== '') $order->set_billing_first_name($name);
+        if ($email !== '' && !str_ends_with(strtolower($email), '@phone.arena2battle.local')) $order->set_billing_email($email);
+        if ($phone !== '') $order->set_billing_phone($phone);
     }
     private static function assertCheckoutAllowed(int $userId): void
     {

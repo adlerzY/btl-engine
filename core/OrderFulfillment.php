@@ -10,21 +10,29 @@ final class BTL_Order_Fulfillment
         'completed' => 'تکمیل شده',
     ];
 
+    private const CREDENTIAL_LABELS = [
+        'email' => 'ایمیل اکانت',
+        'password' => 'رمز عبور',
+        'battletag' => 'بتل‌تگ',
+    ];
+
+    private static bool $scriptPrinted = false;
+
     public static function boot(): void
     {
         add_action('woocommerce_after_order_itemmeta', [self::class, 'render_admin_fields'], 10, 3);
         add_action('wp_ajax_btl_save_cdkey', [self::class, 'ajax_save_cdkey']);
         add_action('wp_ajax_btl_reveal_credential', [self::class, 'ajax_reveal_credential']);
         add_action('wp_ajax_btl_update_fulfillment_status', [self::class, 'ajax_update_fulfillment_status']);
-        add_action('admin_footer-post.php', [self::class, 'inline_admin_script']);
-        add_action('admin_footer-post-new.php', [self::class, 'inline_admin_script']);
+        add_action('admin_footer', [self::class, 'inline_admin_script']);
     }
 
     public static function render_admin_fields($item_id, $item, $product): void
     {
         if (!current_user_can('manage_woocommerce') || !$item instanceof WC_Order_Item_Product) return;
 
-        $orderId = $item->get_order_id();
+        $item_id = (int)$item_id;
+        $orderId = (int)$item->get_order_id();
         $deliveryMethod = $item->get_meta('روش تحویل');
 
         if ($deliveryMethod === 'code') {
@@ -44,10 +52,22 @@ final class BTL_Order_Fulfillment
         }
 
         if (in_array($deliveryMethod, ['direct', 'gift'], true)) {
+            $types = BTL_Secure_Fields::credentialTypesByOrder($orderId)[$item_id] ?? [];
+            $retention = BTL_Credential_Retention::state($item);
             $nonce = wp_create_nonce('btl_reveal_' . $item_id);
-            echo '<div class="btl-box btl-reveal-box" style="margin-top:8px;padding:8px;border:1px solid #ccd0d4;background:#f8f9fa;" data-item="' . esc_attr($item_id) . '" data-order="' . esc_attr($orderId) . '" data-nonce="' . esc_attr($nonce) . '">';
-            echo '<button type="button" class="button btl-reveal-btn">نمایش اطلاعات ورود</button>';
-            echo '<div class="btl-reveal-result" style="margin-top:6px;font-family:monospace;direction:ltr;"></div>';
+            $hasFields = !$retention['wiped'] && !empty($types);
+
+            echo '<div class="btl-box btl-reveal-box" style="margin-top:8px;padding:8px;border:1px solid #ccd0d4;background:#f8f9fa;" data-item="' . esc_attr($item_id) . '" data-order="' . esc_attr($orderId) . '" data-nonce="' . esc_attr($nonce) . '" data-has="' . ($hasFields ? '1' : '0') . '">';
+            if ($retention['wiped']) {
+                echo '<span style="color:#d63638;">اطلاعات ورود این آیتم ۲۴ ساعت پس از تکمیل حذف شده است.</span>';
+            } elseif (!$types) {
+                echo '<span style="color:#d63638;">اطلاعات ورود برای این آیتم ثبت نشده است.</span>';
+            } else {
+                $names = array_map(static fn($type) => self::CREDENTIAL_LABELS[$type] ?? $type, $types);
+                echo '<strong>اطلاعات ثبت‌شده:</strong> ' . esc_html(implode('، ', $names)) . ' ';
+                echo '<button type="button" class="button btl-reveal-btn">نمایش اطلاعات ورود</button>';
+                echo '<div class="btl-reveal-result" style="margin-top:6px;font-family:monospace;direction:ltr;text-align:left;"></div>';
+            }
             echo '</div>';
 
             $fulfillmentNonce = wp_create_nonce('btl_fulfillment_' . $item_id);
@@ -92,7 +112,11 @@ final class BTL_Order_Fulfillment
 
         $itemId  = absint($_POST['item_id'] ?? 0);
         $orderId = absint($_POST['order_id'] ?? 0);
+        if (!$itemId || !$orderId) wp_send_json_error('ورودی نامعتبر', 400);
         if (!wp_verify_nonce($_POST['nonce'] ?? '', 'btl_reveal_' . $itemId)) wp_send_json_error('نشست نامعتبر', 403);
+
+        $item = btl_get_order_item_cached($itemId);
+        if (!$item || (int)$item->get_order_id() !== $orderId) wp_send_json_error('آیتم نامعتبر', 404);
 
         $userId = get_current_user_id();
         $result = [];
@@ -104,6 +128,12 @@ final class BTL_Order_Fulfillment
         if (empty($result)) {
             wp_send_json_error('اطلاعاتی یافت نشد (شاید سفارش تکمیل/لغو شده و اطلاعات پاک شده باشد).', 404);
         }
+
+        BTL_Admin_Audit::record($userId, 'ORDER_CREDENTIALS_REVEAL', 'order_item', $itemId, 'success', [
+            'order_id' => $orderId,
+            'fields' => array_keys($result),
+            'source' => 'wp_admin',
+        ]);
 
         wp_send_json_success($result);
     }
@@ -175,10 +205,48 @@ final class BTL_Order_Fulfillment
 
     public static function inline_admin_script(): void
     {
+        if (self::$scriptPrinted || !function_exists('get_current_screen')) return;
+
+        $screen = get_current_screen();
+        if (!$screen) return;
+
+        $allowed = ['shop_order'];
+        if (function_exists('wc_get_page_screen_id')) {
+            $allowed[] = wc_get_page_screen_id('shop-order');
+        }
+        if (!in_array($screen->id, $allowed, true)) return;
+
+        self::$scriptPrinted = true;
         $ajaxUrl = admin_url('admin-ajax.php');
         ?>
         <script>
         jQuery(function ($) {
+            var labels = { email: 'ایمیل', password: 'پسورد', battletag: 'بتل‌تگ' };
+
+            function revealBox(box) {
+                var button = box.find('.btl-reveal-btn');
+                button.prop('disabled', true);
+                $.post('<?php echo esc_js($ajaxUrl); ?>', {
+                    action: 'btl_reveal_credential',
+                    item_id: box.data('item'),
+                    order_id: box.data('order'),
+                    nonce: box.data('nonce')
+                }, function (res) {
+                    var out = box.find('.btl-reveal-result').empty();
+                    button.prop('disabled', false);
+                    if (!res.success) {
+                        out.append($('<div>').css('color', '#d63638').text(res.data));
+                        return;
+                    }
+                    $.each(['email', 'password', 'battletag'], function (_, key) {
+                        if (res.data[key]) out.append($('<div>').text(labels[key] + ': ' + res.data[key]));
+                    });
+                }).fail(function () {
+                    button.prop('disabled', false);
+                    box.find('.btl-reveal-result').empty().append($('<div>').css('color', '#d63638').text('خطا در ارتباط با سرور'));
+                });
+            }
+
             $(document).on('click', '.btl-cdkey-save', function () {
                 var btn = $(this);
                 $.post('<?php echo esc_js($ajaxUrl); ?>', {
@@ -194,20 +262,7 @@ final class BTL_Order_Fulfillment
             });
 
             $(document).on('click', '.btl-reveal-btn', function () {
-                var box = $(this).closest('.btl-reveal-box');
-                $.post('<?php echo esc_js($ajaxUrl); ?>', {
-                    action: 'btl_reveal_credential',
-                    item_id: box.data('item'),
-                    order_id: box.data('order'),
-                    nonce: box.data('nonce')
-                }, function (res) {
-                    if (!res.success) { box.find('.btl-reveal-result').text(res.data); return; }
-                    var lines = [];
-                    if (res.data.email) lines.push('ایمیل: ' + res.data.email);
-                    if (res.data.password) lines.push('پسورد: ' + res.data.password);
-                    if (res.data.battletag) lines.push('بتل‌تگ: ' + res.data.battletag);
-                    box.find('.btl-reveal-result').text(lines.join(' | '));
-                });
+                revealBox($(this).closest('.btl-reveal-box'));
             });
 
             $(document).on('click', '.btl-fulfillment-save', function () {
@@ -229,6 +284,10 @@ final class BTL_Order_Fulfillment
                         box.find('.btl-fulfillment-result').text(res.data).css('color', '#d63638');
                     }
                 });
+            });
+
+            $('.btl-reveal-box[data-has="1"]').each(function () {
+                revealBox($(this));
             });
         });
         </script>

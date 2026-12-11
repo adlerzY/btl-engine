@@ -10,6 +10,9 @@ final class BTL_Admin_Orders
         'completed' => true,
     ];
 
+    private const LIST_STATUSES = ['pending', 'on-hold', 'processing', 'completed', 'cancelled', 'failed', 'refunded'];
+    private const DEFAULT_STATUSES = ['pending', 'on-hold', 'processing', 'completed'];
+
     public static function boot(): void
     {
         add_action('graphql_register_types', [self::class, 'register'], 12);
@@ -91,9 +94,9 @@ final class BTL_Admin_Orders
                 $first = min(max((int)($args['first'] ?? 20), 1), 50);
                 $offset = BTL_Customer_Tickets::decodeCursor($args['after'] ?? null);
                 $status = sanitize_key((string)($args['status'] ?? ''));
-                $search = trim(sanitize_text_field((string)($args['search'] ?? '')));
+                $search = trim(self::normalizeDigits(sanitize_text_field((string)($args['search'] ?? ''))));
                 $direction = strtolower((string)($args['order'] ?? 'desc')) === 'asc' ? 'ASC' : 'DESC';
-                $statuses = in_array($status, ['processing', 'completed'], true) ? [$status] : ['processing', 'completed'];
+                $statuses = in_array($status, self::LIST_STATUSES, true) ? [$status] : self::DEFAULT_STATUSES;
 
                 $queryArgs = [
                     'limit' => $first + 1,
@@ -386,6 +389,41 @@ final class BTL_Admin_Orders
         ]);
     }
 
+    private static function normalizeDigits(string $value): string
+    {
+        return strtr($value, [
+            '۰' => '0', '۱' => '1', '۲' => '2', '۳' => '3', '۴' => '4',
+            '۵' => '5', '۶' => '6', '۷' => '7', '۸' => '8', '۹' => '9',
+            '٠' => '0', '١' => '1', '٢' => '2', '٣' => '3', '٤' => '4',
+            '٥' => '5', '٦' => '6', '٧' => '7', '٨' => '8', '٩' => '9',
+        ]);
+    }
+
+    private static function customerInfo(WC_Order $order): array
+    {
+        $customerId = (int)$order->get_customer_id();
+        $user = $customerId ? get_userdata($customerId) : false;
+
+        $name = trim((string)$order->get_formatted_billing_full_name());
+        if ($name === '' && $user instanceof WP_User) {
+            $name = trim((string)$user->display_name);
+        }
+
+        $email = trim((string)$order->get_billing_email());
+        if ($email === '' && $user instanceof WP_User) {
+            $email = trim((string)$user->user_email);
+        }
+        if (str_ends_with(strtolower($email), '@phone.arena2battle.local')) {
+            $email = '';
+        }
+
+        return [
+            'id' => $customerId ?: null,
+            'name' => $name,
+            'email' => $email,
+        ];
+    }
+
     private static function connection(array $orders, bool $hasNext, int $offset): array
     {
         $orderIds = array_map(static fn(WC_Order $order): int => (int)$order->get_id(), $orders);
@@ -425,7 +463,7 @@ final class BTL_Admin_Orders
         $items = [];
         $allCompleted = true;
         $anyProgress = false;
-        $customerId = (int)$order->get_customer_id();
+        $customer = self::customerInfo($order);
         $cdkeyCounts ??= BTL_Secure_Fields::countsByOrder((int)$order->get_id(), 'cdkey');
 
         if ($detail) {
@@ -497,9 +535,9 @@ final class BTL_Admin_Orders
             'total' => (string)$order->get_total(),
             'currency' => (string)$order->get_currency(),
             'date' => $order->get_date_created() ? $order->get_date_created()->date(DATE_ATOM) : null,
-            'customerId' => $customerId ?: null,
-            'customerName' => $customerId ? (string)$order->get_formatted_billing_full_name() : (string)$order->get_billing_first_name(),
-            'customerEmail' => (string)$order->get_billing_email(),
+            'customerId' => $customer['id'],
+            'customerName' => $customer['name'],
+            'customerEmail' => $customer['email'],
             'items' => $items,
             'notes' => [],
             'linkedTicketIds' => [],
