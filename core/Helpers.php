@@ -70,6 +70,19 @@ final class BTL_Helpers
         error_log('[BTL] ' . $message);
     }
 
+    /** Opt-in, fixed event names and numerical counters only. */
+    public static function deliveryEvent(int $orderId, string $event, array $metrics = []): void
+    {
+        if (!defined('BTL_DELIVERY_TRACE') || !BTL_DELIVERY_TRACE || $orderId < 1) return;
+        $now = microtime(true);
+        self::logger('delivery ' . json_encode([
+            'order' => $orderId,
+            'event' => $event,
+            'utc_ms' => (int) round($now * 1000),
+            'request_ms' => (int) round(($now - ($_SERVER['REQUEST_TIME_FLOAT'] ?? $now)) * 1000),
+        ] + array_map('intval', $metrics)));
+    }
+
     public static function cacheKey(string $prefix, $id): string
     {
         return sprintf(

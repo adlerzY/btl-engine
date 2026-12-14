@@ -33,6 +33,7 @@ function btl_autoload_core_class(string $class): void
             'BTL_Region_Registry' => 'RegionRegistry.php',
             'BTL_Cache' => 'Cache.php',
             'BTL_Invalidation' => 'Invalidation.php',
+            'BTL_Manual_Pricing' => 'ManualPricing.php',
             'BTL_Price_Engine' => 'PriceEngine.php',
             'BTL_Rate_Gateway' => 'RateGateway.php',
             'BTL_Navasan_Rate_Gateway' => 'RateGateway.php',
@@ -120,6 +121,13 @@ function btl_get_order_item_cached(int $itemId)
 
 add_filter('woocommerce_taxonomy_args_pa_region_shop', ['BTL_Region_Taxonomy', 'expose_to_graphql']);
 add_filter('register_taxonomy_args', ['BTL_Region_Taxonomy', 'expose_existing_taxonomy'], 10, 2);
+
+// Function checks do not trigger class autoloading. Make the queue entrypoint
+// available even when no other request handler has loaded the revalidator.
+function btl_queue_revalidation(array $tags): void
+{
+    BTL_Revalidator::queue($tags);
+}
 
 add_action('btl_revalidate_flush', ['BTL_Revalidator', 'flush'], 10);
 

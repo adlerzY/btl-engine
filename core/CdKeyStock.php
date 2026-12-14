@@ -318,7 +318,10 @@ final class BTL_CdKey_Stock
         if ($orderId < 1 || $itemId < 1) return null;
         $name = 'btl_cdkey_item_' . $orderId . '_' . $itemId;
         $ok = (int) $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, 5)', $name));
-        return $ok === 1 ? $name : null;
+        if ($ok !== 1) return null;
+        // A concurrent request may have committed while this request waited.
+        BTL_Secure_Fields::invalidateCountCache($orderId, 'cdkey');
+        return $name;
     }
 
     public static function releaseOrderItemLock(?string $name): void
@@ -350,21 +353,30 @@ final class BTL_CdKey_Stock
         $limit = $max !== null ? ' LIMIT ' . max(1, (int)$max) : '';
         $ids = array_map('intval', $wpdb->get_col($wpdb->prepare("SELECT id FROM " . self::table() . " WHERE {$where} ORDER BY id ASC{$limit}", $args)));
         $assigned = 0;
+        // Automatic fulfillment caps the entire line, including codes supplied
+        // manually. The admin path passes a token and a per-reservation limit.
+        $remaining = $reservationToken === null && $max !== null
+            ? max(0, $max - BTL_Secure_Fields::countByOrderItem($orderId, $itemId, 'cdkey'))
+            : count($ids);
         foreach ($ids as $id) {
+            if (!$remaining) break;
             $wpdb->query('START TRANSACTION');
             try {
                 $row = $wpdb->get_row($wpdb->prepare("SELECT * FROM " . self::table() . " WHERE id=%d FOR UPDATE", $id));
-                if (!$row || (int) $row->order_id !== $orderId || (int) $row->item_id !== $itemId) { $wpdb->query('ROLLBACK'); continue; }
+                if (!$row || !in_array($row->status, ['reserved', 'used'], true) || (int) $row->order_id !== $orderId || (int) $row->item_id !== $itemId) { $wpdb->query('ROLLBACK'); continue; }
                 $sourceKey = 'stock:' . $id;
                 if ($row->status === 'used') {
                     $ok = BTL_Secure_Fields::existsSource($orderId, $itemId, 'cdkey', $sourceKey);
-                    if (!$ok) {
+                    $repair = !$ok;
+                    if ($repair) {
                         $plain = BTL_Secure_Vault::decrypt((string)$row->ciphertext);
                         $ok = $plain !== null && BTL_Secure_Fields::store($orderId, $itemId, 'cdkey', $plain, $sourceKey);
                     }
                     $wpdb->query($ok ? 'COMMIT' : 'ROLLBACK');
-                    if ($ok) $assigned++;
-                    else BTL_Helpers::logger("CdKeyStock: used row {$id} is missing secure assignment and could not be repaired");
+                    if ($ok) {
+                        $assigned++;
+                        if ($repair) $remaining--;
+                    } else BTL_Helpers::logger("CdKeyStock: used row {$id} is missing secure assignment and could not be repaired");
                     continue;
                 }
                 $plain = BTL_Secure_Vault::decrypt((string) $row->ciphertext);
@@ -378,6 +390,7 @@ final class BTL_CdKey_Stock
                 if ($ok === false || $ok === 0) throw new RuntimeException('stock_update_failed');
                 $wpdb->query('COMMIT');
                 $assigned++;
+                $remaining--;
             } catch (Throwable $e) {
                 $wpdb->query('ROLLBACK');
                 BTL_Helpers::logger("CdKeyStock: assignment failed for stock row {$id}");
@@ -394,6 +407,46 @@ final class BTL_CdKey_Stock
         $missing = max(0, $quantity - $assigned - $reserved);
         if ($missing === 0) return true;
         return self::reserveForOrder($orderId, [['product_id'=>$productId,'variation_id'=>$variationId,'item_id'=>$itemId,'quantity'=>$missing]], wp_generate_password(40, false, false));
+    }
+
+    /** Share the admin lock across status hooks, payment retries and stock backfills.
+     * Return false only when the inventory cannot cover the remaining quantity.
+     */
+    private static function fulfillItem(int $orderId, int $itemId, int $productId, int $variationId, int $needed): bool
+    {
+        $lock = self::acquireOrderItemLock($orderId, $itemId);
+        if (!$lock) {
+            BTL_Helpers::deliveryEvent($orderId, 'item_lock_busy', ['item' => $itemId]);
+            return true;
+        }
+
+        try {
+            $fresh = wc_get_order($orderId);
+            if (!$fresh || !$fresh->is_paid() || !in_array($fresh->get_status(), ['processing', 'completed'], true)) return true;
+
+            for ($attempt = 0; $attempt < 3; $attempt++) {
+                $done = BTL_Secure_Fields::countByOrderItem($orderId, $itemId, 'cdkey');
+                if ($done >= $needed) return true;
+                $reserved = self::reservedCountForItem($orderId, $itemId);
+                BTL_Helpers::deliveryEvent($orderId, 'assignment_start', [
+                    'item' => $itemId, 'attempt' => $attempt, 'needed' => $needed,
+                    'assigned' => $done, 'reserved' => $reserved,
+                ]);
+
+                if ($reserved + $done < $needed &&
+                    !self::ensureReservationsForItem($orderId, $itemId, $productId, $variationId, $needed)) {
+                    BTL_Helpers::deliveryEvent($orderId, 'reservation_failed', ['item' => $itemId]);
+                    return false;
+                }
+                self::assignReservedForItem($orderId, $itemId, null, $needed);
+                $count = BTL_Secure_Fields::countByOrderItem($orderId, $itemId, 'cdkey');
+                BTL_Helpers::deliveryEvent($orderId, 'assignment_end', ['item' => $itemId, 'assigned' => $count]);
+                if ($count >= $needed) return true;
+            }
+            return true;
+        } finally {
+            self::releaseOrderItemLock($lock);
+        }
     }
 
     public static function maybe_assign_on_status_change($orderId, $oldStatus, $newStatus, $order): void
@@ -417,15 +470,10 @@ final class BTL_CdKey_Stock
         if (!$order) return;
         foreach ($order->get_items('line_item') as $itemId => $item) {
             if ($item->get_meta('روش تحویل') !== 'code') continue;
-            $product = $item->get_product(); if (!$product) continue;
-            $variationId = (int) $item->get_variation_id();
-            $productId = $variationId ? (int) $product->get_parent_id() : (int) $item->get_product_id();
             $needed = max(1, (int) $item->get_quantity());
-            for ($attempt = 0; $attempt < 3; $attempt++) {
-                if (BTL_Secure_Fields::countByOrderItem($orderId, (int) $itemId, 'cdkey') >= $needed) break;
-                if (!self::ensureReservationsForItem($orderId, (int) $itemId, $productId, $variationId, $needed)) break;
-                self::assignReservedForItem($orderId, (int) $itemId);
-            }
+            if (BTL_Secure_Fields::countByOrderItem($orderId, (int) $itemId, 'cdkey') >= $needed) continue;
+            // Use the purchased IDs, even if the catalog entry has since been removed.
+            self::fulfillItem($orderId, (int) $itemId, (int) $item->get_product_id(), (int) $item->get_variation_id(), $needed);
         }
     }
 
@@ -467,13 +515,9 @@ final class BTL_CdKey_Stock
             if (!$order || !in_array($order->get_status(), ['processing','completed'], true)) continue;
             $needed = max(1, (int)$item->get_quantity());
             if (BTL_Secure_Fields::countByOrderItem((int)$order->get_id(), (int)$itemId, 'cdkey') >= $needed) continue;
-            for ($attempt = 0; $attempt < 3; $attempt++) {
-                if (BTL_Secure_Fields::countByOrderItem((int) $order->get_id(), (int) $itemId, 'cdkey') >= $needed) break;
-                if (!self::ensureReservationsForItem((int) $order->get_id(), (int) $itemId, $productId, $variationId, $needed)) {
-                    $stockExhausted = true;
-                    break 2;
-                }
-                self::assignReservedForItem((int) $order->get_id(), (int) $itemId);
+            if (!self::fulfillItem((int) $order->get_id(), (int) $itemId, $productId, $variationId, $needed)) {
+                $stockExhausted = true;
+                break;
             }
         }
         if (!$stockExhausted && count($itemIds ?: []) === self::BACKFILL_LIMIT) {
@@ -490,6 +534,17 @@ final class BTL_CdKey_Stock
     }
 
     public static function storeManualAssignment(int $orderId, int $itemId, string $plaintext, bool $allowUnpaid = false): bool
+    {
+        $lock = self::acquireOrderItemLock($orderId, $itemId);
+        if (!$lock) return false;
+        try {
+            return self::storeLockedAssignment($orderId, $itemId, $plaintext, $allowUnpaid);
+        } finally {
+            self::releaseOrderItemLock($lock);
+        }
+    }
+
+    private static function storeLockedAssignment(int $orderId, int $itemId, string $plaintext, bool $allowUnpaid): bool
     {
         $item = btl_get_order_item_cached($itemId);
         if (!$item || (int)$item->get_order_id() !== $orderId || $item->get_meta('روش تحویل') !== 'code') return false;

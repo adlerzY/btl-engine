@@ -58,14 +58,6 @@ final class BTL_Revalidator
             $out['failed'] = is_array($failed) ? count(self::normalize_tags($failed)) : 0;
             return $out;
         }
-    public static function stats(): array
-    {
-        $out = self::queue_stats();
-        $error = get_option(self::LAST_ERROR_OPTION, []);
-        $out['lastError'] = is_array($error) && $error ? $error : null;
-        $out['lastOkAt'] = (int) get_option(self::LAST_OK_OPTION, 0);
-        return $out;
-    }
 
         self::$tableReady = true;
         $rows = $wpdb->get_results("SELECT state, COUNT(*) AS c, MIN(created_at) AS o FROM {$table} GROUP BY state");
@@ -81,6 +73,15 @@ final class BTL_Revalidator
             }
         }
 
+        return $out;
+    }
+
+    public static function stats(): array
+    {
+        $out = self::queue_stats();
+        $error = get_option(self::LAST_ERROR_OPTION, []);
+        $out['lastError'] = is_array($error) && $error ? $error : null;
+        $out['lastOkAt'] = (int) get_option(self::LAST_OK_OPTION, 0);
         return $out;
     }
 
@@ -827,7 +828,4 @@ final class BTL_Revalidator
             time() - max(60, $olderThanSeconds)
         ));
     }
-function btl_queue_revalidation(array $tags): void
-{
-    BTL_Revalidator::queue($tags);
 }

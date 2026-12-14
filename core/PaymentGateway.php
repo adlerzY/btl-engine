@@ -732,6 +732,7 @@ final class BTL_Payment_Gateway
 
         $orderId = (int) $order->get_id();
 
+        BTL_Helpers::deliveryEvent($orderId, 'callback');
         if (!self::traceBelongs($order, $provider->id(), $trace)) {
             self::logOrder($orderId, $provider, 'trace_mismatch');
             return self::redirectResult('cancelled', $orderId);
@@ -863,6 +864,9 @@ final class BTL_Payment_Gateway
     private static function scheduleReconcile(int $orderId, string $providerId, string $trace, int $attempt = 0): void
     {
         if ($orderId < 1 || $trace === '' || !isset(self::RECONCILE_DELAYS[$attempt])) return;
+        BTL_Helpers::deliveryEvent($orderId, 'reconcile_requested', [
+            'attempt' => $attempt, 'delay_s' => self::RECONCILE_DELAYS[$attempt],
+        ]);
         self::scheduleSingle(self::HOOK_RECONCILE, [$orderId, $providerId, $trace, $attempt], self::RECONCILE_DELAYS[$attempt]);
     }
 
@@ -910,6 +914,9 @@ final class BTL_Payment_Gateway
             self::flagForReview($order, 'تکمیل خودکار سفارش پس از چند تلاش ناموفق ماند.');
             return;
         }
+        BTL_Helpers::deliveryEvent((int) $order->get_id(), 'retry_requested', [
+            'attempt' => $next, 'delay_s' => self::COMPLETE_DELAYS[$next - 1],
+        ]);
         self::scheduleSingle(self::HOOK_COMPLETE, [(int) $order->get_id(), $next], self::COMPLETE_DELAYS[$next - 1]);
     }
 
@@ -1008,6 +1015,7 @@ final class BTL_Payment_Gateway
             }
 
             $result = $provider->verify($trace, $current);
+            BTL_Helpers::deliveryEvent($orderId, 'verify_response', ['ok' => !empty($result['ok'])]);
             if (empty($result['ok'])) {
                 self::logOrder($orderId, $provider, (string) ($result['reason'] ?? 'verify_failed'));
                 return self::isTransientResult($result) ? 'transient' : 'unpaid';
@@ -1029,6 +1037,7 @@ final class BTL_Payment_Gateway
             $order->set_transaction_id($trace);
             $order->save();
 
+            BTL_Helpers::deliveryEvent($orderId, 'verified');
             self::queueCompletion($orderId);
             return 'verified';
         } finally {
@@ -1049,20 +1058,16 @@ final class BTL_Payment_Gateway
 
     private static function ensureCodeKeysAssigned(WC_Order $order): bool
     {
-        foreach ($order->get_items('line_item') as $itemId => $item) {
-            if ($item->get_meta('روش تحویل') !== 'code') continue;
-            if (!class_exists('BTL_Secure_Fields') || !class_exists('BTL_CdKey_Stock')) return false;
-            $needed = max(1, (int) $item->get_quantity());
-            if (BTL_Secure_Fields::countByOrderItem((int) $order->get_id(), (int) $itemId, 'cdkey') >= $needed) continue;
-            $status = $order->get_status();
-            BTL_CdKey_Stock::maybe_assign_on_status_change((int) $order->get_id(), $status, $status, $order);
-            if (BTL_Secure_Fields::countByOrderItem((int) $order->get_id(), (int) $itemId, 'cdkey') < $needed) return false;
-        }
-        return true;
+        if (!self::hasPendingCodeKeys($order)) return true;
+        if (!class_exists('BTL_CdKey_Stock') || !class_exists('BTL_Secure_Fields')) return false;
+        $status = $order->get_status();
+        BTL_CdKey_Stock::maybe_assign_on_status_change((int) $order->get_id(), $status, $status, $order);
+        return !self::hasPendingCodeKeys($order);
     }
 
     public static function run_reconcile($orderId = 0, $providerId = '', $trace = '', $attempt = 0): void
     {
+        BTL_Helpers::deliveryEvent((int) $orderId, 'reconcile_start', ['attempt' => (int) $attempt]);
         $orderId = (int) $orderId;
         $attempt = max(0, (int) $attempt);
         $trace = (string) $trace;
@@ -1124,9 +1129,11 @@ final class BTL_Payment_Gateway
             return;
         }
 
+        BTL_Helpers::deliveryEvent($orderId, 'complete_start', ['attempt' => $attempt]);
         $lockKey = self::COMPLETE_LOCK_PREFIX . $orderId;
         $lockValue = self::acquireLock($lockKey, self::COMPLETE_LOCK_TTL);
         if ($lockValue === null) {
+            BTL_Helpers::deliveryEvent($orderId, 'lock_busy');
             self::retryCompletion($order, $attempt);
             return;
         }
@@ -1146,6 +1153,7 @@ final class BTL_Payment_Gateway
 
             if (!$order->is_paid()) {
                 self::setState($order, 'completing');
+                BTL_Helpers::deliveryEvent($orderId, 'wc_payment_start');
                 $order->payment_complete($trace);
                 $order = wc_get_order($orderId);
                 if (!$order instanceof WC_Order) return;
@@ -1161,6 +1169,7 @@ final class BTL_Payment_Gateway
                 return;
             }
 
+            BTL_Helpers::deliveryEvent($orderId, 'wc_payment_done');
             if (!self::ensureCodeKeysAssigned($order)) {
                 BTL_Helpers::logger(sprintf(
                     'Payment code assignment incomplete for order %d; retry %d queued.',
@@ -1171,6 +1180,7 @@ final class BTL_Payment_Gateway
                 return;
             }
 
+            BTL_Helpers::deliveryEvent($orderId, 'fulfillment_checked');
             if ($order->get_meta(self::META_COMPLETION_NOTE) !== 'yes') {
                 $reference = trim((string) $order->get_meta(self::META_REFERENCE));
                 $order->add_order_note(sprintf(

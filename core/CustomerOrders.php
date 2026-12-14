@@ -141,6 +141,20 @@ final class BTL_Customer_Orders
             'nodes' => ['type' => ['list_of' => 'BtlMyOrder']],
             'pageInfo' => ['type' => 'BtlCursorPageInfo'],
         ]]);
+        register_graphql_field('RootQuery', 'myOrderStatus', [
+            'type' => 'BtlMyOrder',
+            'args' => ['orderId' => ['type' => ['non_null' => 'Int']]],
+            'resolve' => static function ($root, $args): ?array {
+                $userId = (int) get_current_user_id();
+                $id = (int) ($args['orderId'] ?? 0);
+                if ($userId < 1 || $id < 1) return null;
+                $order = wc_get_order($id);
+                if (!$order instanceof WC_Order || (int) $order->get_customer_id() !== $userId) return null;
+                $counts = BTL_Secure_Fields::countsByOrder($id, 'cdkey');
+                BTL_Helpers::deliveryEvent($id, 'status_read', ['assigned' => array_sum($counts)]);
+                return self::myOrderPayload($order, $counts);
+            },
+        ]);
         register_graphql_field('RootQuery', 'myOrders', [
             'type' => 'BtlMyOrderConnection',
             'args' => [
@@ -162,6 +176,9 @@ final class BTL_Customer_Orders
         $totalQuantity = 0;
         foreach ($lineItems as $li) {
             $line = self::validateLine((array)$li);
+            if ($line['clientPrice'] !== null && abs($line['clientPrice'] - $line['unitPrice']) > 0.5) {
+                throw new GraphQL\Error\UserError('قیمت محصول تغییر کرده است. سبد خرید را دوباره بررسی کنید.');
+            }
             $totalQuantity += (int)$line['quantity'];
             if ($totalQuantity > self::MAX_CART_QUANTITY) {
                 throw new GraphQL\Error\UserError('سقف خرید ' . self::MAX_CART_QUANTITY . ' عدد می‌باشد.');
@@ -309,8 +326,11 @@ final class BTL_Customer_Orders
             } elseif ($key !== '' && !str_starts_with($key, '_')) $publicMeta[sanitize_text_field($key)] = sanitize_text_field($value);
         }
         if (!in_array($delivery, ['code','direct','gift'], true)) throw new GraphQL\Error\UserError('روش تحویل نامعتبر است.');
+        $actual = self::variationRegionValue($product);
+        if ($region === '' && $actual !== null) {
+            $region = BTL_Region_Registry::canonical($actual) ?? '';
+        }
         if ($region !== '') {
-            $actual = self::variationRegionValue($product);
             if ($actual !== null && !BTL_Region_Registry::matches($actual, $region)) throw new GraphQL\Error\UserError('ریجن انتخاب‌شده برای این محصول معتبر نیست.');
             $region = BTL_Region_Registry::canonical($region) ?? $region;
         }

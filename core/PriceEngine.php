@@ -247,10 +247,12 @@ final class BTL_Price_Engine
         $currency = strtoupper((string)$currency);
         $rate = isset($rates[$currency]) ? (float)$rates[$currency] : null;
         $base = self::priceValue($variation->get_meta('base_foreign_price'));
+        $manual = $variation->get_meta(BTL_Manual_Pricing::KEY);
+        $manual = is_array($manual) ? $manual : [];
 
         if ($base !== null && ($rate === null || $rate <= 0)) {
             self::stat('no_rate');
-            return false;
+            if (!$manual && !$variation->get_meta('_btl_manual_active')) return false;
         }
 
         if ($base === null) {
@@ -264,7 +266,9 @@ final class BTL_Price_Engine
         $regularPrice = null;
         $activePrice = null;
 
-        if ($base !== null && $rate !== null && $rate > 0) {
+        if (isset($manual['direct']['final'])) {
+            $regularPrice = $activePrice = (int) $manual['direct']['final'];
+        } elseif ($base !== null && $rate !== null && $rate > 0) {
             [$regularPrice, $activePrice] = self::foreignToToman(
                 $base,
                 $rate,
@@ -287,7 +291,8 @@ final class BTL_Price_Engine
             $gameDiscount,
             $commissionDiscount,
             $globalCommission,
-            $rate
+            $rate,
+            $manual['gift']['final'] ?? null
         );
         $dirty |= self::syncDelivery(
             $variation,
@@ -295,8 +300,10 @@ final class BTL_Price_Engine
             $gameDiscount,
             $commissionDiscount,
             $globalCommission,
-            $rate
+            $rate,
+            $manual['code']['final'] ?? null
         );
+        $dirty |= self::meta($variation, '_btl_manual_active', $manual ? '1' : '');
         $dirty |= self::meta($variation, '_btl_pricing_region', $region['region'] ?? '');
         $dirty |= self::meta($variation, '_btl_pricing_currency', $currency);
         $dirty |= self::meta($variation, '_btl_rate_source', self::rateSource($currency));
@@ -381,11 +388,17 @@ final class BTL_Price_Engine
         float $gameDiscount,
         float $commissionDiscount,
         float $globalCommission,
-        ?float $rate
+        ?float $rate,
+        ?int $manualPrice
     ): bool {
         $newKey = $method === 'gift' ? '_btl_gift_price' : '_btl_code_price';
         $finalKey = $method === 'gift' ? '_btl_gift_final_price' : '_btl_code_final_price';
         $regularKey = $method === 'gift' ? '_btl_gift_regular_price' : '_btl_code_regular_price';
+
+        if ($manualPrice !== null) {
+            return self::meta($product, $finalKey, $manualPrice)
+                | self::meta($product, $regularKey, $manualPrice);
+        }
 
         $rawNewPrice = $product->get_meta($newKey);
         $foreign = self::priceValue($rawNewPrice);

@@ -67,6 +67,8 @@ final class BTL_Admin
                 'wrapper_class' => 'form-row form-row-last',
             ]);
 
+            BTL_Manual_Pricing::render($variation, (int) $loop);
+
             self::render_text_field([
                 'id' => "_btl_game_discount[$loop]",
                 'label' => 'Game Discount (%)',
@@ -117,6 +119,23 @@ final class BTL_Admin
             return;
         }
 
+        $manualChanged = false;
+        $key = BTL_Manual_Pricing::KEY;
+        if (isset($_POST[$key][$index])) {
+            try {
+                $rules = BTL_Manual_Pricing::parse((array) wp_unslash($_POST[$key][$index]));
+            } catch (InvalidArgumentException $e) {
+                WC_Admin_Meta_Boxes::add_error('مقادیر قیمت دستی متغیر ' . $variation_id . ' نامعتبر است. قیمت‌های اختصاصی ذخیره نشدند.');
+                return;
+            }
+            $old = $product->get_meta($key);
+            $manualChanged = $rules !== (is_array($old) ? $old : []);
+            if ($manualChanged) {
+                if ($rules) $product->update_meta_data($key, $rules);
+                else $product->delete_meta_data($key);
+            }
+        }
+
         $gift = self::sanitize($_POST['_btl_gift_price'][$index] ?? '');
         $code = self::sanitize($_POST['_btl_code_price'][$index] ?? '');
         $base = self::sanitize($_POST['base_foreign_price'][$index] ?? '');
@@ -140,7 +159,7 @@ final class BTL_Admin
             ? array_values(array_intersect(['gift', 'code'], $legacyPending))
             : array_values(array_intersect(['gift', 'code'], array_filter(array_map('trim', explode(',', (string)$legacyPending)))));
 
-        if ($oldGift === $gift && $oldCode === $code && $oldBase === $base
+        if (!$manualChanged && $oldGift === $gift && $oldCode === $code && $oldBase === $base
             && $oldGameDiscount === $gameDiscount && $oldGameDiscountEndAt === (int)($gameDiscountEndAt ?? 0)
             && $oldCommissionDiscount === $commissionDiscount && $oldCommissionDiscountEndAt === (int)($commissionDiscountEndAt ?? 0)
             && !$legacyPending) {

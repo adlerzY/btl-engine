@@ -187,7 +187,7 @@ final class BTL_Secure_Fields
         return (int)($counts[(int)$itemId] ?? 0);
     }
 
-    private static function invalidateCountCache(int $orderId, string $fieldType): void
+    public static function invalidateCountCache(int $orderId, string $fieldType): void
     {
         unset(self::$orderFieldCountCache[((int)$orderId) . ':' . (string)$fieldType]);
     }
