@@ -22,6 +22,7 @@ final class BTL_GraphQL
         add_filter('register_post_type_args', [self::class, 'expose_support_ticket_type'], 10, 2);
         add_filter('graphql_post_object_connection_query_args', [self::class, 'restrict_support_ticket_query'], 10, 5);
         add_filter('graphql_post_object_connection_query_args', [self::class, 'apply_region_filter'], 10, 5);
+        add_filter('posts_search', [self::class, 'include_slug_in_product_search'], 20, 2);
         add_action('graphql_register_types', [self::class, 'register'], 10);
     }
 
@@ -92,24 +93,31 @@ final class BTL_GraphQL
 
         return $query_args;
     }
-        public static function include_slug_in_product_search($columns, $search = '', $query = null)
+    public static function include_slug_in_product_search($search, $query)
     {
-        if (!function_exists('is_graphql_request') || !is_graphql_request()) {
-            return $columns;
-        }
-        if (!$query instanceof WP_Query) {
-            return $columns;
+        if (!$search || !($query instanceof WP_Query) || !function_exists('is_graphql_request') || !is_graphql_request()) {
+            return $search;
         }
 
-        $postTypes = (array) $query->get('post_type');
-        if (!in_array('product', $postTypes, true)) {
-            return $columns;
+        if (array_values((array) $query->get('post_type')) !== ['product']) {
+            return $search;
         }
 
-        $columns = (array) $columns;
-        $columns[] = 'post_name';
+        $keyword = trim((string) $query->get('s'));
+        if (strlen($keyword) < 2 || strlen($keyword) > 100 || !preg_match('/^[a-zA-Z0-9]+(?:[ -]+[a-zA-Z0-9]+)*$/D', $keyword)) {
+            return $search;
+        }
 
-        return array_values(array_unique($columns));
+        global $wpdb;
+        $slug = strtolower(preg_replace('/[ -]+/', '-', $keyword));
+        $pattern = '%' . $wpdb->esc_like($slug) . '%';
+        $native = preg_replace('/^\s*AND\s+/i', '', trim($search), 1);
+        $slugCondition = $wpdb->prepare("{$wpdb->posts}.post_name LIKE %s", $pattern);
+        if (!is_user_logged_in()) {
+            $slugCondition .= " AND {$wpdb->posts}.post_password = ''";
+        }
+
+        return " AND (({$native}) OR ({$slugCondition})) ";
     }
 
     private static function region_excluded_product_ids(string $regionSlug): array
