@@ -77,6 +77,7 @@ function btl_autoload_core_class(string $class): void
         $map = [
             'BTL_Helpers' => 'Helpers.php',
             'BTL_Sandbox_Store' => 'SandboxStore.php',
+            'BTL_Sandbox_Admin' => 'SandboxAdmin.php',
             'BTL_Pricing_Fields' => 'PricingFields.php',
             'BTL_Pricing_Settings' => 'PricingSettings.php',
             'BTL_Region_Registry' => 'RegionRegistry.php',
@@ -258,6 +259,7 @@ add_action('graphql_register_types', ['BTL_Order_Retry', 'register'], 11);
 add_action('graphql_register_types', ['BTL_Payment_Gateway', 'register_graphql'], 10);
 
 if (is_admin()) {
+    BTL_Sandbox_Admin::boot();
     BTL_Content_Matrix::boot();
     BTL_Order_Fulfillment::boot();
     BTL_Admin::boot();
