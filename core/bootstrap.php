@@ -108,6 +108,7 @@ function btl_autoload_core_class(string $class): void
             'BTL_Helpers' => 'Helpers.php',
             'BTL_Sandbox_Store' => 'SandboxStore.php',
             'BTL_Sandbox_Admin' => 'SandboxAdmin.php',
+            'BTL_Sandbox_Api' => 'SandboxApi.php',
             'BTL_Pricing_Fields' => 'PricingFields.php',
             'BTL_Pricing_Settings' => 'PricingSettings.php',
             'BTL_Region_Registry' => 'RegionRegistry.php',
@@ -199,6 +200,7 @@ if (defined('WP_CLI') && WP_CLI && class_exists('WP_CLI')) {
 
 
 if (defined('BTL_SANDBOX_ENABLED') && BTL_SANDBOX_ENABLED === true) {
+    add_action('rest_api_init', ['BTL_Sandbox_Api', 'register']);
     add_action('btl_sandbox_expire_pending', ['BTL_Sandbox_Store', 'expirePending']);
 }
 
