@@ -38,7 +38,7 @@ final class BTL_Sandbox_Store
     // Internal storage primitive. Not exposed to GraphQL or REST.
     public static function create(int $productId, int $quantity): string
     {
-        if ($quantity < 1 || $quantity > 10) {
+        if ($quantity < 1 || $quantity > self::simulatedAvailability()) {
             throw new InvalidArgumentException('Invalid sandbox quantity.');
         }
         $product = wc_get_product($productId);
@@ -65,6 +65,13 @@ final class BTL_Sandbox_Store
             throw new RuntimeException('Sandbox order could not be stored.');
         }
         return $id;
+    }
+
+    // Virtual stock is intentionally unlimited per product, capped per order.
+    // No production inventory or reservation tables are accessed.
+    public static function simulatedAvailability(): int
+    {
+        return 10;
     }
 
     public static function find(string $id): ?array
