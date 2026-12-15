@@ -17,6 +17,13 @@ function btl_is_sandbox_graphql_path(): bool
     return explode('?', $_SERVER['REQUEST_URI'] ?? '', 2)[0] === '/btl-sandbox-graphql';
 }
 
+if (btl_is_sandbox_graphql_path()) {
+    // WooCommerce can open a session before WPGraphQL starts executing the request.
+    add_filter('woocommerce_session_handler', static function (): string {
+        return BTL_Sandbox_Woo_Session::class;
+    }, PHP_INT_MAX);
+}
+
 function btl_is_sandbox_read(bool $activate = false): bool
 {
     static $active = false;
@@ -51,6 +58,8 @@ function btl_start_sandbox_graphql(): void
         ($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST' || get_current_user_id() !== 0 ||
         !empty($_SERVER['HTTP_AUTHORIZATION']) || !empty($_SERVER['REDIRECT_HTTP_AUTHORIZATION']) ||
         !empty($_SERVER['HTTP_COOKIE']) || !empty($_SERVER['HTTP_X_BTL_SESSION_ID']) ||
+        !empty($_SERVER['HTTP_WOOCOMMERCE_SESSION']) || !empty($_SERVER['HTTP_CART_TOKEN']) ||
+        isset($_GET['session']) ||
         !empty($_SERVER['HTTP_X_BTL_ADMIN_REQUEST'])) {
         btl_reject_sandbox_graphql(403);
     }
@@ -116,6 +125,11 @@ function btl_guard_staging_graphql($data)
         if ($operations !== 1) throw new RuntimeException('Exactly one query required.');
         // WooGraphQL stock aggregates and SQL filters use WooCommerce inventory tables.
         \GraphQL\Language\Visitor::visit($document, [
+            'Field' => static function ($field): void {
+                if (in_array($field->name->value, ['cart', 'cartItem', 'cartFee', 'customer', 'sessionToken'], true)) {
+                    throw new RuntimeException('Unsupported WooCommerce session field.');
+                }
+            },
             'ObjectField' => static function ($field): void {
                 if ($field->name->value === 'stockStatus') throw new RuntimeException('Unsupported stock filter.');
             },
@@ -197,6 +211,7 @@ function btl_autoload_core_class(string $class): void
             'BTL_Sandbox_Store' => 'SandboxStore.php',
             'BTL_Sandbox_Admin' => 'SandboxAdmin.php',
             'BTL_Sandbox_Api' => 'SandboxApi.php',
+            'BTL_Sandbox_Woo_Session' => 'SandboxWooSession.php',
             'BTL_Pricing_Fields' => 'PricingFields.php',
             'BTL_Pricing_Settings' => 'PricingSettings.php',
             'BTL_Region_Registry' => 'RegionRegistry.php',
