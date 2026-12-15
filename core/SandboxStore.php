@@ -20,11 +20,29 @@ final class BTL_Sandbox_Store
         return max(0, min(100000, (int) get_option('btl_sandbox_default_stock', 100)));
     }
 
+    public static function availableBatch(array $ids): array
+    {
+        global $wpdb;
+        static $memo = [];
+        $ids = array_values(array_unique(array_filter(array_map('intval', $ids))));
+        $missing = array_diff($ids, array_keys($memo));
+        $table = self::inventoryTable();
+        foreach (array_chunk($missing, 400) as $chunk) {
+            $slots = implode(',', array_fill(0, count($chunk), '%d'));
+            $rows = $wpdb->get_results($wpdb->prepare("SELECT product_id, available FROM {$table} WHERE product_id IN ({$slots})", $chunk), ARRAY_A);
+            if ($wpdb->last_error) throw new RuntimeException('Sandbox inventory unavailable.');
+            foreach ($chunk as $id) $memo[$id] = self::defaultStock();
+            foreach ($rows ?: [] as $row) $memo[(int)$row['product_id']] = (int)$row['available'];
+        }
+        return array_intersect_key($memo, array_flip($ids));
+    }
+
     public static function stock(int $productId): array
     {
         global $wpdb;
         $table = self::inventoryTable();
         $row = $wpdb->get_row($wpdb->prepare("SELECT * FROM {$table} WHERE product_id = %d", $productId), ARRAY_A);
+        if ($wpdb->last_error) throw new RuntimeException('Sandbox inventory unavailable.');
         return $row ?: ['product_id' => $productId, 'available' => self::defaultStock(), 'reserved' => 0, 'sold' => 0];
     }
 
@@ -189,7 +207,7 @@ final class BTL_Sandbox_Store
         $column = $success ? 'sold' : 'available';
         if ($updated !== 1 || $wpdb->query($wpdb->prepare("UPDATE {$inventory} SET reserved = reserved - %d, {$column} = {$column} + %d WHERE product_id = %d AND reserved >= %d", $quantity, $quantity, (int) $row['product_id'], $quantity)) !== 1) throw new RuntimeException('Sandbox settlement failed.');
         if ($wpdb->query('COMMIT') === false) throw new RuntimeException('Sandbox commit failed.');
-        return !$expire || $expired;
+        return !$expire;
         } catch (Throwable $e) {
             $wpdb->query('ROLLBACK');
             return false;
