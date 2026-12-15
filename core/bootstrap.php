@@ -1,6 +1,54 @@
 <?php
 defined('ABSPATH') || exit;
 
+
+/**
+ * Staging traffic is anonymous and read-only until commerce is isolated.
+ * The header is a restriction marker, never an authorization credential.
+ */
+function btl_guard_staging_graphql($data, $request = null)
+{
+    if (!isset($_SERVER['HTTP_X_BTL_STAGING'])) {
+        return $data;
+    }
+
+    $expected = defined('BTL_STAGING_SHARED_SECRET') ? (string) BTL_STAGING_SHARED_SECRET : '';
+    $provided = (string) ($_SERVER['HTTP_X_BTL_STAGING'] ?? '');
+
+    if (strlen($expected) < 32 || !hash_equals($expected, $provided)
+        || get_current_user_id() !== 0
+        || !empty($_SERVER['HTTP_AUTHORIZATION'])
+        || !empty($_SERVER['REDIRECT_HTTP_AUTHORIZATION'])
+        || !empty($_SERVER['HTTP_COOKIE'])
+        || !empty($_SERVER['HTTP_X_BTL_SESSION_ID'])
+        || !empty($_SERVER['HTTP_X_BTL_ADMIN_REQUEST'])
+        || !is_array($data) || !is_string($data['query'] ?? null)) {
+        throw new \GraphQL\Error\UserError('Staging request denied.');
+    }
+
+    try {
+        $document = \GraphQL\Language\Parser::parse($data['query']);
+        $operations = 0;
+        foreach ($document->definitions as $definition) {
+            if ($definition instanceof \GraphQL\Language\AST\OperationDefinitionNode) {
+                ++$operations;
+                if ($definition->operation !== 'query') {
+                    throw new \RuntimeException('Read-only staging.');
+                }
+            }
+        }
+        if ($operations !== 1) {
+            throw new \RuntimeException('Exactly one query required.');
+        }
+    } catch (\Throwable $error) {
+        throw new \GraphQL\Error\UserError('Staging accepts one read-only query.');
+    }
+
+    return $data;
+}
+
+add_filter('graphql_request_data', 'btl_guard_staging_graphql', 1, 2);
+
 function btl_is_admin_graphql_request(): bool
 {
     if (!isset($_SERVER['HTTP_X_BTL_ADMIN_REQUEST']) || $_SERVER['HTTP_X_BTL_ADMIN_REQUEST'] !== '1') {
