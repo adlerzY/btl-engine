@@ -44,7 +44,28 @@ function btl_guard_staging_graphql($data, $request = null)
         throw new \GraphQL\Error\UserError('Staging accepts one read-only query.');
     }
 
+    add_filter('woocommerce_product_get_stock_quantity', 'btl_sandbox_stock_quantity', 99, 2);
+    add_filter('woocommerce_product_variation_get_stock_quantity', 'btl_sandbox_stock_quantity', 99, 2);
+    add_filter('woocommerce_product_get_stock_status', 'btl_sandbox_stock_status', 99, 2);
+    add_filter('woocommerce_product_variation_get_stock_status', 'btl_sandbox_stock_status', 99, 2);
     return $data;
+}
+
+function btl_sandbox_stock_quantity($value, $product)
+{
+    if (!in_array($product->get_type(), ['simple', 'variation'], true)) return $value;
+    return (int) BTL_Sandbox_Store::stock($product->get_id())['available'];
+}
+
+function btl_sandbox_stock_status($value, $product)
+{
+    if ($product->is_type('variable')) {
+        foreach ($product->get_children() as $id) {
+            if ((int) BTL_Sandbox_Store::stock((int) $id)['available'] > 0) return 'instock';
+        }
+        return 'outofstock';
+    }
+    return btl_sandbox_stock_quantity($value, $product) > 0 ? 'instock' : 'outofstock';
 }
 
 add_filter('graphql_request_data', 'btl_guard_staging_graphql', 1, 2);
@@ -162,10 +183,13 @@ spl_autoload_register('btl_autoload_core_class');
 if (defined('WP_CLI') && WP_CLI && class_exists('WP_CLI')) {
     WP_CLI::add_command('btl sandbox install', static function (): void {
         BTL_Sandbox_Store::install();
+        if (!wp_next_scheduled('btl_sandbox_expire_pending')) wp_schedule_event(time() + 60, 'hourly', 'btl_sandbox_expire_pending');
         WP_CLI::success('Sandbox schema installation requested.');
     });
 }
 
+
+add_action('btl_sandbox_expire_pending', ['BTL_Sandbox_Store', 'expirePending']);
 
 BTL_Migrations::boot();
 BTL_Otp::boot();
