@@ -25,6 +25,10 @@ final class BTL_Sandbox_Admin
         if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             check_admin_referer('btl_sandbox_manage');
             $action = sanitize_key($_POST['sandbox_action'] ?? '');
+            $lock = 'btl_sandbox_' . md5(DB_NAME . $wpdb->prefix);
+            if ((int) $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, 0)', $lock)) !== 1) {
+                wp_die('Sandbox busy. Retry shortly.', '', ['response' => 429]);
+            }
             try {
                 if ($action === 'default') {
                     update_option('btl_sandbox_default_stock', max(0, min(100000, (int) ($_POST['stock'] ?? 100))), false);
@@ -39,11 +43,13 @@ final class BTL_Sandbox_Admin
                         throw $e;
                     }
                 } elseif ($action === 'purge') {
-                    if ($wpdb->query("DELETE FROM {$orders} WHERE status IN ('completed','failed')") === false) throw new RuntimeException('Purge failed.');
+                    if ($wpdb->query("DELETE FROM {$orders} WHERE status IN ('completed','failed','expired')") === false) throw new RuntimeException('Purge failed.');
                 }
                 echo '<div class="notice notice-success"><p>Sandbox updated.</p></div>';
             } catch (Throwable $e) {
                 echo '<div class="notice notice-error"><p>Sandbox operation failed.</p></div>';
+            } finally {
+                $wpdb->get_var($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $lock));
             }
         }
         echo '<div class="wrap"><h1>Sandbox Manager</h1><p>Test data only. Production stock and WooCommerce orders are not modified.</p>';
