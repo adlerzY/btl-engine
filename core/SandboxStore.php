@@ -167,8 +167,14 @@ final class BTL_Sandbox_Store
     {
         global $wpdb;
         $table = self::table();
+        $lock = 'btl_sandbox_' . md5(DB_NAME . $wpdb->prefix);
+        if ((int) $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, 0)', $lock)) !== 1) return;
+        try {
         $ids = $wpdb->get_col($wpdb->prepare("SELECT id FROM {$table} WHERE status = 'pending' AND created_at <= %s ORDER BY created_at LIMIT 100", gmdate('Y-m-d H:i:s', time() - 1800)));
         foreach ($ids ?: [] as $id) self::simulatePayment($id, false, true);
+        } finally {
+            $wpdb->get_var($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $lock));
+        }
     }
 
     // Atomic transition: no WooCommerce order, stock, key or notification hooks.
