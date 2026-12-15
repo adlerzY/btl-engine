@@ -33,6 +33,13 @@ final class BTL_Sandbox_Api
             return new WP_Error('sandbox_busy', 'Sandbox busy', ['status' => 429]);
         }
         try {
+            $window = (int) floor(time() / 60);
+            $rate = get_option('btl_sandbox_api_rate', []);
+            $count = (int) (($rate['window'] ?? 0) === $window ? ($rate['count'] ?? 0) : 0);
+            if ($count >= 30) return new WP_Error('sandbox_rate', 'Sandbox rate limit', ['status' => 429]);
+            if (!update_option('btl_sandbox_api_rate', ['window' => $window, 'count' => $count + 1], false)) {
+                return new WP_Error('sandbox_rate_unavailable', 'Sandbox unavailable', ['status' => 503]);
+            }
             $data = $request->get_json_params();
             if (!is_array($data)) return new WP_Error('sandbox_input', 'Invalid input', ['status' => 400]);
             $action = $data['action'] ?? '';
