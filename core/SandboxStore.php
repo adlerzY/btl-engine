@@ -9,6 +9,38 @@ final class BTL_Sandbox_Store
         return $wpdb->prefix . 'btl_sandbox_orders';
     }
 
+    public static function inventoryTable(): string
+    {
+        global $wpdb;
+        return $wpdb->prefix . 'btl_sandbox_inventory';
+    }
+
+    public static function defaultStock(): int
+    {
+        return max(0, min(100000, (int) get_option('btl_sandbox_default_stock', 100)));
+    }
+
+    public static function stock(int $productId): array
+    {
+        global $wpdb;
+        $table = self::inventoryTable();
+        $row = $wpdb->get_row($wpdb->prepare("SELECT * FROM {$table} WHERE product_id = %d", $productId), ARRAY_A);
+        return $row ?: ['product_id' => $productId, 'available' => self::defaultStock(), 'reserved' => 0, 'sold' => 0];
+    }
+
+    public static function setStock(int $productId, int $available): void
+    {
+        global $wpdb;
+        $product = wc_get_product($productId);
+        if (!$product || !in_array($product->get_type(), ['simple', 'variation'], true) || $available < 0 || $available > 100000) {
+            throw new InvalidArgumentException('Invalid sandbox inventory.');
+        }
+        $table = self::inventoryTable();
+        if ($wpdb->query($wpdb->prepare("INSERT INTO {$table} (product_id,available) VALUES (%d,%d) ON DUPLICATE KEY UPDATE available = VALUES(available)", $productId, $available)) === false) {
+            throw new RuntimeException('Sandbox inventory update failed.');
+        }
+    }
+
     // Explicit installation only; never run from a storefront request.
     public static function install(): void
     {
@@ -51,6 +83,13 @@ final class BTL_Sandbox_Store
         global $wpdb;
         $id = wp_generate_uuid4();
         $now = current_time('mysql', true);
+        $inventory = self::inventoryTable();
+        if ($wpdb->query("START TRANSACTION") === false) throw new RuntimeException("Sandbox transaction failed.");
+        try {
+        if ($wpdb->query($wpdb->prepare("INSERT IGNORE INTO {$inventory} (product_id,available) VALUES (%d,%d)", $productId, self::defaultStock())) === false ||
+            $wpdb->query($wpdb->prepare("UPDATE {$inventory} SET available = available - %d, reserved = reserved + %d WHERE product_id = %d AND available >= %d", $quantity, $quantity, $productId, $quantity)) !== 1) {
+            throw new RuntimeException("Insufficient sandbox stock.");
+        }
         $result = $wpdb->insert(self::table(), [
             'id' => $id,
             'product_id' => $productId,
@@ -64,10 +103,15 @@ final class BTL_Sandbox_Store
         if ($result !== 1) {
             throw new RuntimeException('Sandbox order could not be stored.');
         }
+        if ($wpdb->query("COMMIT") === false) throw new RuntimeException("Sandbox commit failed.");
         return $id;
+        } catch (Throwable $e) {
+            $wpdb->query("ROLLBACK");
+            throw $e;
+        }
     }
 
-    // Virtual stock is intentionally unlimited per product, capped per order.
+    // Per-order quantity cap; actual availability is reserved atomically.
     // No production inventory or reservation tables are accessed.
     public static function simulatedAvailability(): int
     {
@@ -98,11 +142,12 @@ final class BTL_Sandbox_Store
     {
         global $wpdb;
         $table = self::table();
-        $quantity = (int) $wpdb->get_var($wpdb->prepare(
-            "SELECT quantity FROM {$table} WHERE id = %s AND status = 'pending'", $id
-        ));
+        if ($wpdb->query("START TRANSACTION") === false) return false;
+        try {
+        $row = $wpdb->get_row($wpdb->prepare("SELECT product_id, quantity FROM {$table} WHERE id = %s AND status = 'pending' FOR UPDATE", $id), ARRAY_A);
+        $quantity = (int) ($row["quantity"] ?? 0);
         if ($quantity < 1 || $quantity > 10) {
-            return false;
+            throw new RuntimeException("Invalid sandbox order.");
         }
         $keys = [];
         if ($success) {
@@ -110,7 +155,7 @@ final class BTL_Sandbox_Store
                 $keys[] = 'SANDBOX-NOT-REDEEMABLE-' . strtoupper(bin2hex(random_bytes(12)));
             }
         }
-        return $wpdb->update($table, [
+        $updated = $wpdb->update($table, [
             'status' => $success ? 'completed' : 'failed',
             'simulated_keys' => wp_json_encode($keys),
             'simulated_events' => wp_json_encode($success ? [
@@ -120,6 +165,15 @@ final class BTL_Sandbox_Store
                 ['channel' => 'revalidation', 'status' => 'suppressed'],
             ] : []),
             'updated_at' => current_time('mysql', true),
-        ], ['id' => $id, 'status' => 'pending'], ['%s','%s','%s','%s'], ['%s','%s']) === 1;
+        ], ['id' => $id, 'status' => 'pending'], ['%s','%s','%s','%s'], ['%s','%s']);
+        $inventory = self::inventoryTable();
+        $column = $success ? 'sold' : 'available';
+        if ($updated !== 1 || $wpdb->query($wpdb->prepare("UPDATE {$inventory} SET reserved = reserved - %d, {$column} = {$column} + %d WHERE product_id = %d AND reserved >= %d", $quantity, $quantity, (int) $row['product_id'], $quantity)) !== 1) throw new RuntimeException('Sandbox settlement failed.');
+        if ($wpdb->query('COMMIT') === false) throw new RuntimeException('Sandbox commit failed.');
+        return true;
+        } catch (Throwable $e) {
+            $wpdb->query('ROLLBACK');
+            return false;
+        }
     }
 }
