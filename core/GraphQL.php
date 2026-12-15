@@ -1790,6 +1790,13 @@ final class BTL_GraphQL
         return strtolower(trim((string)($aliases[0] ?? $regionSlug)));
     }
 
+    private static $sandboxArchive = [];
+
+    private static function archive_read(string $key)
+    {
+        return btl_is_sandbox_read() ? (self::$sandboxArchive[$key] ?? null) : BTL_Cache::get($key);
+    }
+
     private static function archive_cache_key(int $productId, string $region): string
     {
         return 'archive_pricing_v2_' . $productId . '_' . md5(strtolower($region));
@@ -1808,7 +1815,7 @@ final class BTL_GraphQL
     public static function queue_archive_pricing(int $productId, string $regionSlug)
     {
         $region = self::normalize_region_slug($regionSlug);
-        $hit = BTL_Cache::get(self::archive_cache_key($productId, $region));
+        $hit = self::archive_read(self::archive_cache_key($productId, $region));
         if (is_array($hit)) {
             return $hit;
         }
@@ -1817,7 +1824,7 @@ final class BTL_GraphQL
 
         return new \GraphQL\Deferred(static function () use ($productId, $region) {
             $key = self::archive_cache_key($productId, $region);
-            $hit = BTL_Cache::get($key);
+            $hit = self::archive_read($key);
             if (is_array($hit)) {
                 return $hit;
             }
@@ -1827,7 +1834,7 @@ final class BTL_GraphQL
             self::$archivePending[$region] = [];
             self::compute_archive_batch(array_values(array_unique($ids)), $region);
 
-            $hit = BTL_Cache::get($key);
+            $hit = self::archive_read($key);
             return is_array($hit) ? $hit : self::empty_archive_pricing();
         });
     }
@@ -1836,13 +1843,13 @@ final class BTL_GraphQL
     {
         $region = self::normalize_region_slug($region_slug);
         $key = self::archive_cache_key($product_id, $region);
-        $hit = BTL_Cache::get($key);
+        $hit = self::archive_read($key);
         if (is_array($hit)) {
             return $hit;
         }
 
         self::compute_archive_batch([$product_id], $region);
-        $hit = BTL_Cache::get($key);
+        $hit = self::archive_read($key);
         return is_array($hit) ? $hit : self::empty_archive_pricing();
     }
 
@@ -1875,14 +1882,22 @@ final class BTL_GraphQL
             $meta += self::load_archive_variation_meta($chunk);
         }
 
-        $stock = class_exists('BTL_CdKey_Stock') ? BTL_CdKey_Stock::availableCountsForProducts($productIds) : [];
+        if (btl_is_sandbox_read()) {
+            $counts = BTL_Sandbox_Store::availableBatch($allChildren);
+            $stock = [];
+            foreach ($childrenByProduct as $parent => $children) $stock[$parent] = array_intersect_key($counts, array_flip($children));
+        } else {
+            $stock = class_exists('BTL_CdKey_Stock') ? BTL_CdKey_Stock::availableCountsForProducts($productIds) : [];
+        }
 
         foreach ($productIds as $productId) {
             $children = $childrenByProduct[$productId] ?? [];
             $result = $children
                 ? self::build_archive_pricing($children, $meta, $stock[$productId] ?? [], $region)
                 : self::empty_archive_pricing();
-            BTL_Cache::set(self::archive_cache_key($productId, $region), $result, 'btl', HOUR_IN_SECONDS);
+            $key = self::archive_cache_key($productId, $region);
+            if (btl_is_sandbox_read()) self::$sandboxArchive[$key] = $result;
+            else BTL_Cache::set($key, $result, 'btl', HOUR_IN_SECONDS);
         }
     }
 
