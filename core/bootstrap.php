@@ -26,6 +26,24 @@ function btl_guard_staging_graphql($data, $request = null)
         throw new \GraphQL\Error\UserError('Staging request denied.');
     }
 
+    if (strlen($data['query']) > 32768) {
+        throw new \GraphQL\Error\UserError('Staging query too large.');
+    }
+    global $wpdb;
+    $rateLock = 'btl_sandbox_read_' . md5(DB_NAME . $wpdb->prefix);
+    if ((int) $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, 0)', $rateLock)) !== 1) {
+        throw new \GraphQL\Error\UserError('Staging busy.');
+    }
+    try {
+        $window = (int) floor(time() / 60);
+        $rate = get_option('btl_sandbox_read_rate', []);
+        $count = (int) (($rate['window'] ?? 0) === $window ? ($rate['count'] ?? 0) : 0);
+        if ($count >= 60 || !update_option('btl_sandbox_read_rate', ['window' => $window, 'count' => $count + 1], false)) {
+            throw new \GraphQL\Error\UserError('Staging rate limit.');
+        }
+    } finally {
+        $wpdb->get_var($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $rateLock));
+    }
     try {
         $document = \GraphQL\Language\Parser::parse($data['query']);
         $operations = 0;
@@ -46,6 +64,10 @@ function btl_guard_staging_graphql($data, $request = null)
 
     btl_is_sandbox_read(true);
     nocache_headers();
+    if (!headers_sent()) {
+        header('Cache-Control: private, no-store, max-age=0');
+        header('Vary: X-BTL-Staging', false);
+    }
     add_filter('woocommerce_product_get_stock_quantity', 'btl_sandbox_stock_quantity', 99, 2);
     add_filter('woocommerce_product_variation_get_stock_quantity', 'btl_sandbox_stock_quantity', 99, 2);
     add_filter('woocommerce_product_get_stock_status', 'btl_sandbox_stock_status', 99, 2);
@@ -63,7 +85,7 @@ function btl_is_sandbox_read(bool $activate = false): bool
 function btl_sandbox_stock_quantity($value, $product)
 {
     if (!in_array($product->get_type(), ['simple', 'variation'], true)) return $value;
-    return (int) BTL_Sandbox_Store::stock($product->get_id())['available'];
+    return (int) (BTL_Sandbox_Store::availableBatch([$product->get_id()])[$product->get_id()] ?? 0);
 }
 
 function btl_sandbox_stock_status($value, $product)
