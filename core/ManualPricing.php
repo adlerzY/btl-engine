@@ -5,6 +5,13 @@ defined('ABSPATH') || exit;
 final class BTL_Manual_Pricing
 {
     public const KEY = '_btl_manual_prices_v1';
+    public const CHANNEL_KEY = '_btl_delivery_channel_v1';
+    public const CHANNELS = [
+        'auto' => 'خودکار طبق ویژگی تحویل و قیمت‌ها',
+        'independent' => 'روش‌های مستقل طبق قیمت‌ها',
+        'gift' => 'فقط گیفت',
+        'code' => 'فقط کد',
+    ];
     public const METHODS = ['direct' => 'مستقیم', 'gift' => 'گیفت', 'code' => 'کد فعال‌سازی'];
 
     private static function decimal($input, int $precision): string
@@ -25,6 +32,56 @@ final class BTL_Manual_Pricing
         return implode('.', $parts);
     }
 
+    // Signed integer units. Percentages use basis points to avoid floating-point rounding.
+    private static function signedUnits($input, int $precision): int
+    {
+        if (!is_string($input)) throw new InvalidArgumentException('invalid_adjustment');
+        $input = str_replace('−', '-', trim($input));
+        if ($input === '') return 0;
+        $negative = $input[0] === '-';
+        if ($negative || $input[0] === '+') $input = substr($input, 1);
+        $parts = explode('.', self::decimal($input, $precision));
+        $digits = $parts[0] . str_pad($parts[1] ?? '', $precision, '0');
+        return ($negative ? -1 : 1) * (int)$digits;
+    }
+
+    private static function resolveOrder(array $rules): array
+    {
+        $ordered = [];
+        foreach (array_keys(self::METHODS) as $method) {
+            $path = [];
+            while (isset($rules[$method]['source'])) {
+                if (isset($path[$method])) throw new InvalidArgumentException('circular_price');
+                $path[$method] = true;
+                $method = $rules[$method]['source'];
+                if (!is_string($method) || !isset(self::METHODS[$method])) throw new InvalidArgumentException('invalid_source');
+            }
+            foreach (array_reverse(array_keys($path)) as $dependent) $ordered[$dependent] = true;
+        }
+        return array_keys($ordered);
+    }
+
+    /** Each pair holds regular and final toman. Only consume prices from this calculation. */
+    public static function applyDependencies(array $prices, array $rules): array
+    {
+        foreach ($rules as $method => $rule) {
+            if (!empty($rule['paused'])) $prices[$method] = [null, null];
+        }
+        foreach (self::resolveOrder($rules) as $method) {
+            if (!empty($rules[$method]['paused'])) continue;
+            $rule = $rules[$method];
+            $base = $prices[$rule['source']][1] ?? null;
+            $factor = 10000 + $rule['basisPoints'];
+            $final = null;
+            if (is_int($base) && $base > 0 && $factor > 0 && $base <= intdiv(PHP_INT_MAX - 5000, $factor)) {
+                $value = intdiv($base * $factor + 5000, 10000) + $rule['offset'];
+                if ($value > 0 && $value <= 999999999999) $final = $value;
+            }
+            $prices[$method] = [$final, $final];
+        }
+        return $prices;
+    }
+
     public static function parse(array $rows): array
     {
         $rules = [];
@@ -33,6 +90,15 @@ final class BTL_Manual_Pricing
             if (!is_array($row)) throw new InvalidArgumentException('incomplete_settings');
             $mode = $row['mode'] ?? '';
             if ($mode === 'auto') continue;
+            if (is_string($mode) && str_starts_with($mode, 'from_')) {
+                $source = substr($mode, 5);
+                if (!isset(self::METHODS[$source])) throw new InvalidArgumentException('invalid_source');
+                $basisPoints = self::signedUnits($row['percent'] ?? null, 2);
+                $offset = self::signedUnits($row['offset'] ?? null, 0);
+                if ($basisPoints <= -10000) throw new InvalidArgumentException('invalid_percent');
+                $rules[$method] = compact('mode', 'source', 'basisPoints', 'offset');
+                continue;
+            }
             if (!in_array($mode, ['fixed', 'multiply'], true)) throw new InvalidArgumentException('invalid_mode');
 
             $amount = self::decimal($row['amount'] ?? null, $mode === 'fixed' ? 0 : 4);
@@ -51,33 +117,75 @@ final class BTL_Manual_Pricing
             if ($final < 1 || $final > 999999999999) throw new InvalidArgumentException('invalid_total');
             $rules[$method] = compact('mode', 'amount', 'factor', 'final');
         }
+        foreach (array_keys(self::METHODS) as $method) {
+            $availability = $rows[$method]['availability'] ?? 'enabled';
+            if (!in_array($availability, ['enabled', 'paused'], true)) throw new InvalidArgumentException('invalid_availability');
+            if ($availability === 'paused') {
+                $rules[$method] ??= ['mode' => 'auto'];
+                $rules[$method]['paused'] = true;
+            }
+        }
+        self::resolveOrder($rules);
         return $rules;
     }
 
     public static function render(WC_Product $product, int $index): void
     {
         $rules = (array) $product->get_meta(self::KEY);
+        $channel = $product->get_meta(self::CHANNEL_KEY) ?: 'auto';
+        $salePrices = BTL_Price_Engine::productSalePrices($product);
+        $modes = ['auto'=>'خودکار ریجن','fixed'=>'مبلغ ثابت تومانی','multiply'=>'مقدار × ضریب دستی'];
+        foreach (self::METHODS as $key => $title) $modes['from_' . $key] = 'وابسته به مبلغ نهایی ' . $title;
         ?>
-        <details class="form-row form-row-full" dir="rtl" <?php if (!empty($rules['direct']) || !empty($rules['code']) || !empty($rules['gift'])) echo 'open'; ?>>
+        <details class="form-row form-row-full" dir="rtl" <?php if ($channel !== 'auto' || !empty($rules['direct']) || !empty($rules['code']) || !empty($rules['gift'])) echo 'open'; ?>>
             <summary style="cursor:pointer">قیمت‌گذاری اختصاصی روش‌های تحویل</summary>
+            <p>
+                <label style="float:none;margin:0;width:auto">روش عرضه این متغیر
+                    <select name="<?php echo esc_attr(self::CHANNEL_KEY . '[' . $index . ']'); ?>">
+                        <?php foreach (self::CHANNELS as $value => $caption): ?>
+                            <option value="<?php echo esc_attr($value); ?>" <?php selected($channel, $value); ?>><?php echo esc_html($caption); ?></option>
+                        <?php endforeach; ?>
+                    </select>
+                </label>
+            </p>
+            <p>در حالت فقط گیفت یا فقط کد، قیمت اختصاصی همان روش اولویت دارد. در صورت خالی بودن ورودی آن، قیمت پایه استفاده می‌شود. تنظیمات سایر روش‌ها برای بازگشت حفظ می‌شوند. کد به موجودی نیاز دارد.</p>
             <p>خودکار از قیمت‌های ارزی بالا استفاده می‌کند. قیمت دستی نهایی است و کارمزد و تخفیف دیگری ندارد. برای ضریب دستی، مقدار پایه و ضریب تومانی را وارد کنید.</p>
+            <p>در روش وابسته ابتدا درصد تغییر و سپس مبلغ ثابت روی قیمت نهایی روش مبنا اعمال می‌شود. برای کاهش از علامت منفی استفاده کنید. مقدار خالی یعنی صفر. اگر قیمت مبنا موجود نباشد، روش وابسته غیرفعال می‌شود.</p>
             <?php foreach (self::METHODS as $method => $label):
                 $name = self::KEY . '[' . $index . '][' . $method . ']';
                 $rule = $rules[$method] ?? [];
                 ?>
-                <fieldset style="margin:12px 0">
+                <fieldset class="btl-method-pricing" style="margin:12px 0">
                     <legend><?php echo esc_html($label); ?></legend>
+                    <select aria-label="<?php echo esc_attr('وضعیت ' . $label); ?>" name="<?php echo esc_attr($name); ?>[availability]">
+                        <option value="enabled" <?php selected(empty($rule['paused'])); ?>>فعال طبق قیمت</option>
+                        <option value="paused" <?php selected(!empty($rule['paused'])); ?>>توقف فروش این روش و روش‌های وابسته</option>
+                    </select>
                     <select aria-label="<?php echo esc_attr('محاسبه ' . $label); ?>" name="<?php echo esc_attr($name); ?>[mode]">
-                        <?php foreach (['auto'=>'خودکار ریجن','fixed'=>'مبلغ ثابت تومانی','multiply'=>'مقدار × ضریب دستی'] as $mode => $title): ?>
+                        <?php foreach ($modes as $mode => $title): if ($mode === 'from_' . $method) continue; ?>
                             <option value="<?php echo esc_attr($mode); ?>" <?php selected($rule['mode'] ?? 'auto', $mode); ?>><?php echo esc_html($title); ?></option>
                         <?php endforeach; ?>
                     </select>
-                    <?php foreach (['amount'=>'مبلغ ثابت یا مقدار پایه','factor'=>'ضریب به تومان'] as $field => $title): ?>
-                        <input type="text" inputmode="decimal" dir="ltr" aria-label="<?php echo esc_attr($title . ' ' . $label); ?>"
-                            placeholder="<?php echo esc_attr($title); ?>" name="<?php echo esc_attr($name . '[' . $field . ']'); ?>"
-                            value="<?php echo esc_attr($field === 'factor' && ($rule['mode'] ?? '') === 'fixed' ? '' : ($rule[$field] ?? '')); ?>" />
+                    <?php
+                    $values = [
+                        'amount' => $rule['amount'] ?? '',
+                        'factor' => ($rule['mode'] ?? '') === 'multiply' ? $rule['factor'] : '',
+                        'percent' => isset($rule['basisPoints']) ? number_format($rule['basisPoints'] / 100, 2, '.', '') : '',
+                        'offset' => $rule['offset'] ?? '',
+                    ];
+                    foreach (['amount'=>'مبلغ ثابت یا مقدار پایه','factor'=>'ضریب به تومان','percent'=>'درصد تغییر','offset'=>'تغییر ثابت به تومان'] as $field => $title): ?>
+                        <div class="btl-input-<?php echo esc_attr($field); ?>">
+                            <label style="float:none;margin:0;width:auto"><?php echo esc_html($title); ?>
+                                <input type="text" dir="ltr" aria-label="<?php echo esc_attr($title . ' ' . $label); ?>"
+                                    name="<?php echo esc_attr($name . '[' . $field . ']'); ?>"
+                                    value="<?php echo esc_attr((string)$values[$field]); ?>" />
+                            </label>
+                        </div>
                     <?php endforeach; ?>
-                    <?php if (isset($rule['final'])) echo esc_html('ذخیره‌شده ' . number_format($rule['final']) . ' تومان'); ?>
+                    <?php
+                    $saved = BTL_Price_Engine::priceValue($salePrices[$method][0]);
+                    echo esc_html($saved === null ? 'قیمت فعلی ندارد' : 'قیمت فعلی ' . number_format($saved) . ' تومان');
+                    ?>
                 </fieldset>
             <?php endforeach; ?>
         </details>

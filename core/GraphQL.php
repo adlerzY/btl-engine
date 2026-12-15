@@ -7,6 +7,8 @@ final class BTL_GraphQL
     private static array $pendingRegionAliases = [];
     private static array $termIndex = [];
     private static array $archivePending = [];
+    private static array $offeredPending = [];
+    private static array $offeredByProduct = [];
 
     private static function assertTicketViewer(int $ticketId): void
     {
@@ -21,9 +23,6 @@ final class BTL_GraphQL
     {
         add_filter('register_post_type_args', [self::class, 'expose_support_ticket_type'], 10, 2);
         add_filter('graphql_post_object_connection_query_args', [self::class, 'restrict_support_ticket_query'], 10, 5);
-        add_filter('graphql_post_object_connection_query_args', [self::class, 'apply_region_filter'], 10, 5);
-        add_filter('graphql_post_object_connection_query_args', [self::class, 'mark_product_slug_search'], 20, 5);
-        add_filter('posts_search', [self::class, 'include_slug_in_product_search'], 20, 2);
         add_action('graphql_register_types', [self::class, 'register'], 10);
     }
 
@@ -61,6 +60,17 @@ final class BTL_GraphQL
         }
 
         return $query_args;
+    }
+
+    // WooGraphQL resolves products separately from core WPGraphQL post connections.
+    // Register these only when GraphQL is active, regardless of which bootstrap loaded it.
+    private static function registerProductFilters(): void
+    {
+        foreach (['graphql_post_object_connection_query_args', 'graphql_product_connection_query_args'] as $hook) {
+            add_filter($hook, [self::class, 'apply_region_filter'], 10, 5);
+            add_filter($hook, [self::class, 'mark_product_slug_search'], 20, 5);
+        }
+        add_filter('posts_search', [self::class, 'include_slug_in_product_search'], 20, 2);
     }
 
     public static function apply_region_filter($query_args, $source, $args, $context, $info)
@@ -357,6 +367,7 @@ final class BTL_GraphQL
 
     public static function register(): void
     {
+        self::registerProductFilters();
         BTL_GraphQL::register_objects();
         BTL_GraphQL::register_region_fields();
         BTL_GraphQL::register_region_filter();
@@ -904,6 +915,16 @@ final class BTL_GraphQL
                     (int)($product->databaseId ?? 0),
                     (string)($args['regionSlug'] ?? 'eu')
                 );
+            },
+        ]);
+
+        register_graphql_field('VariableProduct', 'btlOfferedRegions', [
+            'type' => ['list_of' => 'String'],
+            'resolve' => static function ($product) {
+                $id = (int) ($product->databaseId ?? 0);
+                if ($id < 1) return [];
+                self::$offeredPending[$id] = true;
+                return new \GraphQL\Deferred(static fn() => self::offeredRegions($id));
             },
         ]);
 
@@ -1664,7 +1685,7 @@ final class BTL_GraphQL
 
         foreach (['eu', 'us', 'ua'] as $region) {
             BTL_Cache::delete(
-                'archive_pricing_' . $product_id . '_' . md5(strtolower($region)),
+                'archive_pricing_v2_' . $product_id . '_' . md5(strtolower($region)),
                 'btl'
             );
         }
@@ -1725,6 +1746,12 @@ final class BTL_GraphQL
         $metaKeys = [
             '_price',
             '_regular_price',
+            BTL_Manual_Pricing::KEY,
+            BTL_Manual_Pricing::CHANNEL_KEY,
+            'gift_foreign_price_diff',
+            'code_foreign_price_diff',
+            '_btl_gift_price',
+            '_btl_code_price',
             '_btl_gift_final_price',
             '_btl_gift_regular_price',
             '_btl_code_final_price',
@@ -1763,7 +1790,7 @@ final class BTL_GraphQL
 
     private static function archive_cache_key(int $productId, string $region): string
     {
-        return 'archive_pricing_' . $productId . '_' . md5(strtolower($region));
+        return 'archive_pricing_v2_' . $productId . '_' . md5(strtolower($region));
     }
 
     private static function empty_archive_pricing(): array
@@ -1884,14 +1911,12 @@ final class BTL_GraphQL
             $meta = $variationMeta[$variationId] ?? [];
             if (!$meta) continue;
 
-            $giftPrice = $meta['_btl_gift_final_price'] ?? '';
-            $giftRegular = $meta['_btl_gift_regular_price'] ?? '';
-            $codePrice = $meta['_btl_code_final_price'] ?? '';
-            $codeRegular = $meta['_btl_code_regular_price'] ?? '';
+            $prices = BTL_Price_Engine::salePrices($meta);
+            [$directPrice, $directRegular] = $prices['direct'];
+            [$giftPrice, $giftRegular] = $prices['gift'];
+            [$codePrice, $codeRegular] = $prices['code'];
             if ($giftRegular === '') $giftRegular = $giftPrice;
             if ($codeRegular === '') $codeRegular = $codePrice;
-            $directPrice = $meta['_price'] ?? '';
-            $directRegular = $meta['_regular_price'] ?? '';
 
             $discountRaw = $meta['_btl_commission_discount'] ?? '';
             if ($discountRaw !== '') {
@@ -1967,9 +1992,37 @@ final class BTL_GraphQL
         ];
     }
 
+    // Sitemap pages need only published region attributes, not prices, images or key counts.
+    private static function offeredRegions(int $id): array
+    {
+        if (!isset(self::$offeredByProduct[$id])) {
+            global $wpdb;
+            $parents = array_keys(self::$offeredPending);
+            self::$offeredPending = [];
+            $slots = implode(',', array_fill(0, count($parents), '%d'));
+            $rows = $wpdb->get_results($wpdb->prepare(
+                "SELECT DISTINCT p.post_parent, m.meta_value
+                 FROM {$wpdb->posts} p JOIN {$wpdb->postmeta} m ON m.post_id=p.ID
+                 WHERE p.post_type='product_variation' AND p.post_status='publish'
+                 AND p.post_parent IN ($slots) AND (m.meta_key LIKE %s OR m.meta_key LIKE %s)",
+                array_merge($parents, [
+                    $wpdb->esc_like('attribute_') . '%region%',
+                    $wpdb->esc_like('attribute_') . '%ریجن%',
+                ])
+            ));
+            if (!is_array($rows) || !empty($wpdb->last_error)) throw new RuntimeException('region_index_unavailable');
+            foreach ($parents as $parent) self::$offeredByProduct[$parent] = [];
+            foreach ($rows as $row) {
+                $slug = BTL_Region_Registry::canonical((string)$row->meta_value);
+                if ($slug !== null) self::$offeredByProduct[(int)$row->post_parent][$slug] = true;
+            }
+        }
+        return array_keys(self::$offeredByProduct[$id]);
+    }
+
     public static function variation_cards(int $product_id): array
     {
-        return BTL_Cache::remember("variations_{$product_id}", static function () use ($product_id) {
+        return BTL_Cache::remember("variations_v2_{$product_id}", static function () use ($product_id) {
             $product = wc_get_product($product_id);
 
             if (!$product || !$product->is_type('variable')) {
@@ -2081,10 +2134,10 @@ final class BTL_GraphQL
         }
         $regionConfig = $region_slug !== null ? BTL_Region_Registry::config((string)$region_slug) : null;
         $resolvedCurrency = $regionConfig['currency'] ?? null;
-        $giftFinal = $variation->get_meta('_btl_gift_final_price');
-        $giftRegular = $variation->get_meta('_btl_gift_regular_price');
-        $codeFinal = $variation->get_meta('_btl_code_final_price');
-        $codeRegular = $variation->get_meta('_btl_code_regular_price');
+        $prices = BTL_Price_Engine::productSalePrices($variation);
+        [$direct, $directRegular] = $prices['direct'];
+        [$giftFinal, $giftRegular] = $prices['gift'];
+        [$codeFinal, $codeRegular] = $prices['code'];
         $commissionDiscount = BTL_Price_Engine::commissionDiscountPercent($variation);
 
         return [
@@ -2094,9 +2147,9 @@ final class BTL_GraphQL
             'databaseId'            => $variation->get_id(),
             'name'                  => $variation->get_name(),
             'slug'                  => $parent->get_slug(),
-            'price'                 => (string)$variation->get_price(),
-            'regularPrice'          => (string)$variation->get_regular_price(),
-            'salePrice'             => (string)$variation->get_sale_price(),
+            'price'                 => (string)$direct,
+            'regularPrice'          => (string)$directRegular,
+            'salePrice'             => $direct === '' ? '' : (string)$variation->get_sale_price(),
             'imageUrl'              => (function () use ($variation) {
                 $ownImageId = (int) $variation->get_meta('_thumbnail_id');
                 return $ownImageId ? BTL_GraphQL::image_url($ownImageId) : '';

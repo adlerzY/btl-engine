@@ -177,7 +177,7 @@ final class BTL_Price_Engine
                 }
 
                 wp_cache_delete(
-                    "variations_{$product_id}",
+                    "variations_v2_{$product_id}",
                     'btl'
                 );
             }
@@ -278,31 +278,26 @@ final class BTL_Price_Engine
             );
         }
 
+        $prices = ['direct' => [$regularPrice, $activePrice]];
+        foreach (['gift', 'code'] as $method) {
+            $prices[$method] = self::deliveryPrices(
+                $variation, $method, $gameDiscount, $commissionDiscount,
+                $globalCommission, $rate, $manual[$method]['final'] ?? null
+            );
+        }
+        $prices = BTL_Manual_Pricing::applyDependencies($prices, $manual);
+        [$regularPrice, $activePrice] = $prices['direct'];
         $dirty = self::sync_prices(
             $variation,
             $regularPrice,
             $regularPrice !== null && $activePrice !== $regularPrice ? $activePrice : null,
             $activePrice
         );
-
-        $dirty |= self::syncDelivery(
-            $variation,
-            'gift',
-            $gameDiscount,
-            $commissionDiscount,
-            $globalCommission,
-            $rate,
-            $manual['gift']['final'] ?? null
-        );
-        $dirty |= self::syncDelivery(
-            $variation,
-            'code',
-            $gameDiscount,
-            $commissionDiscount,
-            $globalCommission,
-            $rate,
-            $manual['code']['final'] ?? null
-        );
+        foreach (['gift', 'code'] as $method) {
+            [$regular, $final] = $prices[$method];
+            $dirty |= self::meta($variation, '_btl_' . $method . '_final_price', $final ?? 'disabled');
+            $dirty |= self::meta($variation, '_btl_' . $method . '_regular_price', $regular ?? 'disabled');
+        }
         $dirty |= self::meta($variation, '_btl_manual_active', $manual ? '1' : '');
         $dirty |= self::meta($variation, '_btl_pricing_region', $region['region'] ?? '');
         $dirty |= self::meta($variation, '_btl_pricing_currency', $currency);
@@ -382,7 +377,7 @@ final class BTL_Price_Engine
         return $dirty;
     }
 
-    private static function syncDelivery(
+    private static function deliveryPrices(
         WC_Product $product,
         string $method,
         float $gameDiscount,
@@ -390,15 +385,9 @@ final class BTL_Price_Engine
         float $globalCommission,
         ?float $rate,
         ?int $manualPrice
-    ): bool {
+    ): array {
         $newKey = $method === 'gift' ? '_btl_gift_price' : '_btl_code_price';
-        $finalKey = $method === 'gift' ? '_btl_gift_final_price' : '_btl_code_final_price';
-        $regularKey = $method === 'gift' ? '_btl_gift_regular_price' : '_btl_code_regular_price';
-
-        if ($manualPrice !== null) {
-            return self::meta($product, $finalKey, $manualPrice)
-                | self::meta($product, $regularKey, $manualPrice);
-        }
+        if ($manualPrice !== null) return [$manualPrice, $manualPrice];
 
         $rawNewPrice = $product->get_meta($newKey);
         $foreign = self::priceValue($rawNewPrice);
@@ -429,13 +418,7 @@ final class BTL_Price_Engine
             $final = self::applyDiscount($regular, $gameDiscount);
         }
 
-        if ($regular === null || $final === null) {
-            return self::meta($product, $finalKey, 'disabled')
-                | self::meta($product, $regularKey, 'disabled');
-        }
-
-        return self::meta($product, $finalKey, $final)
-            | self::meta($product, $regularKey, $regular);
+        return [$regular, $final];
     }
 
     private static function applyDiscount(float $price, float $percent): int
@@ -531,6 +514,12 @@ final class BTL_Price_Engine
         $gameRaw = $variation->get_meta('_btl_game_discount');
         if ($gameRaw !== '' && strtolower((string)$gameRaw) !== 'disabled' && self::percentage($gameRaw) > 0) {
             $ends[] = (int)$variation->get_meta('_btl_game_discount_end_at');
+        }
+        if (self::priceValue($variation->get_meta('priority_foreign_sale_price')) !== null
+            || self::priceValue($variation->get_meta('base_foreign_sale_price')) !== null) {
+            // The common scheduler runs one second after an inclusive end.
+            $ends[] = (int)$variation->get_meta('foreign_sale_price_dates_from') - 1;
+            $ends[] = (int)$variation->get_meta('foreign_sale_price_dates_to');
         }
         $commissionRaw = $variation->get_meta('_btl_commission_discount');
         if ($commissionRaw !== '' && strtolower((string)$commissionRaw) !== 'disabled' && self::percentage($commissionRaw) > 0) {
@@ -645,28 +634,80 @@ final class BTL_Price_Engine
         return true;
     }
 
-    public static function resolveDeliveryPrice(WC_Product $product, string $deliveryMethod): ?float
+    // Older Woo variations encode the delivery channel in an attribute and
+    // use Woo's native price for it. Never offer that price as direct as well.
+    public static function salePrices(array $meta): array
     {
-        if ($deliveryMethod === 'gift') {
-            return self::readFinalMeta($product, '_btl_gift_final_price');
-        }
+        $prices = [
+            'direct' => [$meta['_price'] ?? '', $meta['_regular_price'] ?? ''],
+            'gift' => [$meta['_btl_gift_final_price'] ?? '', $meta['_btl_gift_regular_price'] ?? ''],
+            'code' => [$meta['_btl_code_final_price'] ?? '', $meta['_btl_code_regular_price'] ?? ''],
+        ];
+        $setting = $meta[BTL_Manual_Pricing::CHANNEL_KEY] ?? '';
+        if ($setting === 'independent') return $prices;
+        $exclusive = in_array($setting, ['gift', 'code'], true);
+        $channel = $exclusive ? $setting : self::attributeChannel($meta);
+        if (!$channel) return $prices;
 
-        if ($deliveryMethod === 'code') {
-            return self::readFinalMeta($product, '_btl_code_final_price');
+        $rules = $meta[BTL_Manual_Pricing::KEY] ?? [];
+        if (is_string($rules)) $rules = maybe_unserialize($rules);
+        $raw = trim((string)($meta['_btl_' . $channel . '_price'] ?? ''));
+        // A legacy input (including "disabled") must not turn into the native price.
+        $legacy = trim((string)($meta[$channel . '_foreign_price_diff'] ?? ''));
+        if ($exclusive) $prices[$channel === 'gift' ? 'code' : 'gift'] = ['', ''];
+        if (!empty($rules[$channel]['paused']) || (empty($rules[$channel]) && in_array(strtolower($raw), ['disabled', 'no'], true))) {
+            $prices[$channel] = ['', ''];
+        } elseif (self::priceValue($prices[$channel][0]) === null && $raw === '' && $legacy === '' && empty($rules[$channel])) {
+            $prices[$channel] = $prices['direct'];
         }
-
-        $price = $product->get_price();
-        if ($price === '' || $price === null) {
-            return null;
-        }
-
-        return (float)$price;
+        $prices['direct'] = ['', ''];
+        return $prices;
     }
 
-    private static function readFinalMeta(WC_Product $product, string $finalKey): ?float
+    private static function attributeChannel(array $meta): ?string
     {
-        $final = $product->get_meta($finalKey);
-        return self::priceValue($final);
+        $implicit = [];
+        $hasDeliveryAttribute = false;
+        foreach ($meta as $key => $value) {
+            if (!str_starts_with($key, 'attribute_') || !is_string($value)) continue;
+            $name = strtolower(rawurldecode($key));
+            $token = strtolower(strtr(rawurldecode(trim($value)), ['ي'=>'ی','ك'=>'ک']));
+            if (!preg_match('/delivery|method|تحویل|روش/u', $name)) {
+                // Older stores used custom taxonomy names with exact delivery slugs.
+                if (in_array($token, ['gift', 'گیفت'], true)) $implicit['gift'] = true;
+                if (in_array($token, ['code', 'کد'], true)) $implicit['code'] = true;
+                continue;
+            }
+            $hasDeliveryAttribute = true;
+            $gift = preg_match('/(?:^|[-_ ]+)(gift|گیفت)(?:$|[-_ ]+)/u', $token);
+            $code = preg_match('/(?:^|[-_ ]+)(code|cdkey|key|کد)(?:$|[-_ ]+)/u', $token);
+            if ($gift === $code) continue;
+            return $gift ? 'gift' : 'code';
+        }
+        return !$hasDeliveryAttribute && count($implicit) === 1 ? array_key_first($implicit) : null;
+    }
+
+    public static function productSalePrices(WC_Product $product): array
+    {
+        $meta = $product->is_type('variation') ? $product->get_variation_attributes() : [];
+        $meta['_price'] = $product->get_price();
+        $meta['_regular_price'] = $product->get_regular_price();
+        foreach (['gift', 'code'] as $method) {
+            $legacyKey = $method . '_foreign_price_diff';
+            $meta[$legacyKey] = $product->get_meta($legacyKey);
+            foreach (['price', 'final_price', 'regular_price'] as $suffix) {
+                $key = '_btl_' . $method . '_' . $suffix;
+                $meta[$key] = $product->get_meta($key);
+            }
+        }
+        $meta[BTL_Manual_Pricing::CHANNEL_KEY] = $product->get_meta(BTL_Manual_Pricing::CHANNEL_KEY);
+        $meta[BTL_Manual_Pricing::KEY] = (array)$product->get_meta(BTL_Manual_Pricing::KEY);
+        return self::salePrices($meta);
+    }
+
+    public static function resolveDeliveryPrice(WC_Product $product, string $deliveryMethod): ?float
+    {
+        return self::priceValue(self::productSalePrices($product)[$deliveryMethod][0] ?? null);
     }
 
     public static function rates(): array

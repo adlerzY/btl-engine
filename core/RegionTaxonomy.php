@@ -21,6 +21,16 @@ final class BTL_Region_Taxonomy
 
     public static function expose_existing_taxonomy(array $args, string $taxonomy): array
     {
+        if ($taxonomy === 'pa_region-shop') {
+            // Reserve PaRegionShop for the current taxonomy when both slugs exist.
+            if (taxonomy_exists(self::TAXONOMY)) return $args;
+            if (function_exists('wc_get_attribute_taxonomies')) {
+                foreach (wc_get_attribute_taxonomies() as $attribute) {
+                    if (($attribute->attribute_name ?? '') === 'region_shop') return $args;
+                }
+            }
+            return self::expose_to_graphql($args);
+        }
         if ($taxonomy !== self::TAXONOMY) {
             return $args;
         }
