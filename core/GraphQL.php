@@ -22,6 +22,7 @@ final class BTL_GraphQL
         add_filter('register_post_type_args', [self::class, 'expose_support_ticket_type'], 10, 2);
         add_filter('graphql_post_object_connection_query_args', [self::class, 'restrict_support_ticket_query'], 10, 5);
         add_filter('graphql_post_object_connection_query_args', [self::class, 'apply_region_filter'], 10, 5);
+        add_filter('graphql_post_object_connection_query_args', [self::class, 'mark_product_slug_search'], 20, 5);
         add_filter('posts_search', [self::class, 'include_slug_in_product_search'], 20, 2);
         add_action('graphql_register_types', [self::class, 'register'], 10);
     }
@@ -93,13 +94,22 @@ final class BTL_GraphQL
 
         return $query_args;
     }
+    public static function mark_product_slug_search($query_args, $source, $args, $context, $info)
+    {
+        if (!empty($args['where']['search']) && in_array('product', (array) ($query_args['post_type'] ?? []), true)) {
+            $query_args['btl_product_slug_search'] = true;
+            $query_args['suppress_filters'] = false;
+        }
+        return $query_args;
+    }
+
     public static function include_slug_in_product_search($search, $query)
     {
-        if (!$search || !($query instanceof WP_Query) || !function_exists('is_graphql_request') || !is_graphql_request()) {
+        if (!$search || !($query instanceof WP_Query) || !$query->get('btl_product_slug_search')) {
             return $search;
         }
 
-        if (array_values((array) $query->get('post_type')) !== ['product']) {
+        if (!in_array('product', (array) $query->get('post_type'), true)) {
             return $search;
         }
 
@@ -117,7 +127,7 @@ final class BTL_GraphQL
             $slugCondition .= " AND {$wpdb->posts}.post_password = ''";
         }
 
-        return " AND (({$native}) OR ({$slugCondition})) ";
+        return " AND (({$native}) OR ({$wpdb->posts}.post_type = 'product' AND {$slugCondition})) ";
     }
 
     private static function region_excluded_product_ids(string $regionSlug): array
