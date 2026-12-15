@@ -384,11 +384,9 @@ final class BTL_Customer_Orders
                 $deliveryMethod = (string)$line['deliveryMethod'];
                 $product = $line['product'];
 
-                $regularPrice = $deliveryMethod === 'gift'
-                    ? BTL_Price_Engine::priceValue($product->get_meta('_btl_gift_regular_price'))
-                    : ($deliveryMethod === 'code'
-                        ? BTL_Price_Engine::priceValue($product->get_meta('_btl_code_regular_price'))
-                        : BTL_Price_Engine::priceValue($product->get_regular_price()));
+                $regularPrice = BTL_Price_Engine::priceValue(
+                    BTL_Price_Engine::productSalePrices($product)[$deliveryMethod][1] ?? null
+                );
                 if ($regularPrice === null) $regularPrice = $unitPrice;
 
                 if ($deliveryMethod === 'code') {

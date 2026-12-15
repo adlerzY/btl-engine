@@ -44,6 +44,10 @@ function btl_autoload_core_class(string $class): void
             'BTL_Scheduler' => 'Scheduler.php',
             'BTL_Revalidator' => 'Revalidator.php',
             'BTL_Migrations' => 'Migrations.php',
+            'BTL_Delivery_Fields' => 'DeliveryFields.php',
+            'BTL_Legacy_Pricing_Fields' => 'LegacyPricingFields.php',
+            'BTL_Catalog_Fields' => 'CatalogFields.php',
+            'BTL_Field_Editor' => 'FieldEditor.php',
             'BTL_Admin' => 'Admin.php',
             'BTL_Admin_Permissions' => 'AdminPermissions.php',
             'BTL_Admin_Audit' => 'AdminAudit.php',
@@ -136,6 +140,9 @@ add_action('woocommerce_update_product', ['BTL_Invalidation', 'on_product_saved'
 add_action('woocommerce_new_product', ['BTL_Invalidation', 'on_product_saved'], 100, 1);
 add_action('woocommerce_update_product_variation', ['BTL_Invalidation', 'on_variation_saved'], 100, 1);
 add_action('woocommerce_new_product_variation', ['BTL_Invalidation', 'on_variation_saved'], 100, 1);
+foreach (['added_post_meta', 'updated_post_meta', 'deleted_post_meta'] as $hook) {
+    add_action($hook, ['BTL_Invalidation', 'on_region_meta'], 10, 3);
+}
 add_action('transition_post_status', ['BTL_Invalidation', 'on_post_status_change'], 20, 3);
 add_action('before_delete_post', ['BTL_Invalidation', 'on_before_delete_post'], 10, 1);
 add_action('created_term', ['BTL_Invalidation', 'on_term_changed'], 20, 3);
@@ -184,7 +191,6 @@ add_action('update_option_btl_pricing_settings', ['BTL_Scheduler', 'on_pricing_s
 
 add_filter('register_post_type_args', ['BTL_GraphQL', 'expose_support_ticket_type'], 10, 2);
 add_filter('graphql_post_object_connection_query_args', ['BTL_GraphQL', 'restrict_support_ticket_query'], 10, 5);
-add_filter('graphql_post_object_connection_query_args', ['BTL_GraphQL', 'apply_region_filter'], 10, 5);
 add_action('woocommerce_before_product_object_save', ['BTL_GraphQL', 'capture_variation_region_state'], 6, 1);
 add_action('woocommerce_update_product_variation', ['BTL_GraphQL', 'invalidate_variation_region_cache'], 110, 1);
 add_action('woocommerce_new_product_variation', ['BTL_GraphQL', 'invalidate_variation_region_cache'], 110, 1);
@@ -193,7 +199,6 @@ add_action('transition_post_status', ['BTL_GraphQL', 'invalidate_region_status_c
 add_action('graphql_register_types', ['BTL_GraphQL', 'register'], 10);
 add_action('graphql_register_types', ['BTL_Order_Retry', 'register'], 11);
 add_action('graphql_register_types', ['BTL_Payment_Gateway', 'register_graphql'], 10);
-add_filter('post_search_columns', ['BTL_GraphQL', 'include_slug_in_product_search'], 10, 3);
 
 if (is_admin()) {
     BTL_Content_Matrix::boot();

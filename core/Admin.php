@@ -6,6 +6,11 @@ final class BTL_Admin
 {
     public static function boot(): void
     {
+        BTL_Field_Editor::boot();
+        BTL_Catalog_Fields::boot();
+        add_action('admin_post_btl_archive_rates', [BTL_Legacy_Pricing_Fields::class, 'saveArchive']);
+        add_action('admin_head-post.php', [self::class, 'pricingStyles']);
+        add_action('admin_head-post-new.php', [self::class, 'pricingStyles']);
         add_action('admin_menu', [self::class, 'registerSettingsPage']);
         add_action('admin_post_btl_save_pricing_settings', [self::class, 'saveSettings']);
         add_action('admin_post_btl_test_rate_api', [self::class, 'testRateApi']);
@@ -26,6 +31,21 @@ final class BTL_Admin
             10,
             1
         );
+    }
+
+    public static function pricingStyles(): void
+    {
+        if (get_current_screen()->post_type !== 'product') return;
+        ?>
+        <style>
+            .btl-method-pricing > div { clear: both; padding: 5px 0; }
+            .btl-method-pricing > div input { float: none !important; }
+            .btl-method-pricing:has(option[value="auto"]:checked) > div,
+            .btl-method-pricing:has(option[value="fixed"]:checked) > div:not(.btl-input-amount),
+            .btl-method-pricing:has(option[value="multiply"]:checked) > :is(.btl-input-percent, .btl-input-offset),
+            .btl-method-pricing:has(option[value^="from_"]:checked) > :is(.btl-input-amount, .btl-input-factor) { display:none; }
+        </style>
+        <?php
     }
 
     public static function fields($loop, $variation_data, $variation): void
@@ -68,6 +88,7 @@ final class BTL_Admin
             ]);
 
             BTL_Manual_Pricing::render($variation, (int) $loop);
+            BTL_Legacy_Pricing_Fields::render($variation, (int)$loop);
 
             self::render_text_field([
                 'id' => "_btl_game_discount[$loop]",
@@ -119,13 +140,27 @@ final class BTL_Admin
             return;
         }
 
+        // Quick edits and truncated WooCommerce submissions must not clear existing prices.
+        foreach (['base_foreign_price','_btl_gift_price','_btl_code_price','_btl_game_discount',
+                  '_btl_game_discount_end_date','_btl_commission_discount','_btl_commission_discount_end_date'] as $field) {
+            if (!is_string($_POST[$field][$index] ?? null)) return;
+        }
+
+        $channelKey = BTL_Manual_Pricing::CHANNEL_KEY;
+        $channel = $_POST[$channelKey][$index] ?? null;
+        if ($channel !== null && (!is_string($channel) || !isset(BTL_Manual_Pricing::CHANNELS[$channel]))) {
+            WC_Admin_Meta_Boxes::add_error('روش عرضه نامعتبر است.');
+            return;
+        }
         $manualChanged = false;
         $key = BTL_Manual_Pricing::KEY;
         if (isset($_POST[$key][$index])) {
             try {
                 $rules = BTL_Manual_Pricing::parse((array) wp_unslash($_POST[$key][$index]));
             } catch (InvalidArgumentException $e) {
-                WC_Admin_Meta_Boxes::add_error('مقادیر قیمت دستی متغیر ' . $variation_id . ' نامعتبر است. قیمت‌های اختصاصی ذخیره نشدند.');
+                WC_Admin_Meta_Boxes::add_error($e->getMessage() === 'circular_price'
+                    ? 'وابستگی قیمت در متغیر ' . $variation_id . ' حلقه‌ای است. یکی از روش‌ها باید مبنای مستقل داشته باشد.'
+                    : 'مقادیر قیمت متغیر ' . $variation_id . ' نامعتبر است. قیمت‌های اختصاصی ذخیره نشدند.');
                 return;
             }
             $old = $product->get_meta($key);
@@ -134,6 +169,23 @@ final class BTL_Admin
                 if ($rules) $product->update_meta_data($key, $rules);
                 else $product->delete_meta_data($key);
             }
+        }
+
+        if ($channel !== null && $channel !== ($product->get_meta($channelKey) ?: 'auto')) {
+            if ($channel === 'auto') $product->delete_meta_data($channelKey);
+            else $product->update_meta_data($channelKey, $channel);
+            $manualChanged = true;
+        }
+
+        if (!BTL_Catalog_Fields::externalEditor() && isset($_POST['btl_legacy'][$index])) {
+            try {
+                $legacy = BTL_Legacy_Pricing_Fields::changes($product, (array)wp_unslash($_POST['btl_legacy'][$index]));
+            } catch (InvalidArgumentException $e) {
+                WC_Admin_Meta_Boxes::add_error('مقادیر قبلی حراج یا تاریخ متغیر ' . $variation_id . ' معتبر نیست. قیمت‌ها ذخیره نشدند.');
+                return;
+            }
+            foreach ($legacy as $legacyKey=>$value) $product->update_meta_data($legacyKey, $value);
+            if ($legacy) $manualChanged = true;
         }
 
         $gift = self::sanitize($_POST['_btl_gift_price'][$index] ?? '');
@@ -162,7 +214,7 @@ final class BTL_Admin
         if (!$manualChanged && $oldGift === $gift && $oldCode === $code && $oldBase === $base
             && $oldGameDiscount === $gameDiscount && $oldGameDiscountEndAt === (int)($gameDiscountEndAt ?? 0)
             && $oldCommissionDiscount === $commissionDiscount && $oldCommissionDiscountEndAt === (int)($commissionDiscountEndAt ?? 0)
-            && !$legacyPending) {
+        ) {
             BTL_Price_Engine::scheduleVariationDiscountBoundary($variation_id);
             return;
         }
@@ -175,7 +227,11 @@ final class BTL_Admin
         $product->update_meta_data('_btl_commission_discount', $commissionDiscount);
         $product->update_meta_data('_btl_commission_discount_end_at', $commissionDiscountEndAt ? (string)$commissionDiscountEndAt : '');
 
-        $product->update_meta_data('_btl_pricing_legacy_pending', '');
+        // Editing one delivery rule must not discard a sibling's unmigrated price.
+        $remaining = array_filter($legacyPending, static fn($method) =>
+            $method === 'gift' ? $gift === '' : $code === ''
+        );
+        $product->update_meta_data('_btl_pricing_legacy_pending', implode(',', $remaining));
         $product->save_meta_data();
         BTL_Price_Engine::scheduleVariationDiscountBoundary($variation_id);
 
@@ -334,6 +390,7 @@ final class BTL_Admin
     {
         if (!current_user_can('manage_woocommerce')) wp_die('Unauthorized');
 
+        BTL_Legacy_Pricing_Fields::archive();
         $snapshot = BTL_Pricing_Settings::adminSnapshot();
         $status = BTL_Rate_Sync::status();
         $nonce = wp_create_nonce('btl_pricing_status');

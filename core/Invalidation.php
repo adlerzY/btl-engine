@@ -232,6 +232,25 @@ final class BTL_Invalidation
         self::queueProduct($id, self::scopeFromChanges($id));
     }
 
+    // Region assignments affect canonical URLs. Price-only sync jobs must not rebuild the sitemap.
+    public static function on_region_meta($metaId, $postId, $key): void
+    {
+        if (!is_string($key) || !str_starts_with($key, 'attribute_')
+            || (stripos($key, 'region') === false && !str_contains($key, 'ریجن'))) return;
+        $post = get_post((int)$postId);
+        if ($post instanceof WP_Post && $post->post_type === 'product_variation') {
+            self::regionIndexChanged((int)$post->post_parent);
+        }
+    }
+
+    private static function regionIndexChanged(int $parentId): void
+    {
+        if (!$parentId) return;
+        self::queueProduct($parentId, self::SCOPE_PRICING);
+        $tags = self::dedupeTags(['seo-sitemap']);
+        if ($tags && function_exists('btl_queue_revalidation')) btl_queue_revalidation($tags);
+    }
+
     public static function on_variation_saved($variation): void
     {
         if (!self::editorialContext()) {
@@ -262,6 +281,11 @@ final class BTL_Invalidation
         }
 
         if ($newStatus !== 'publish' && $oldStatus !== 'publish') {
+            return;
+        }
+
+        if ($post->post_type === 'product_variation') {
+            self::regionIndexChanged((int)$post->post_parent);
             return;
         }
 
@@ -319,6 +343,11 @@ final class BTL_Invalidation
         $post = get_post((int) $postId);
 
         if (!$post) {
+            return;
+        }
+
+        if ($post->post_type === 'product_variation') {
+            self::regionIndexChanged((int)$post->post_parent);
             return;
         }
 
@@ -577,6 +606,7 @@ final class BTL_Invalidation
                 $tags[] = "blog-category-{$term->slug}";
                 break;
 
+            case 'pa_region-shop':
             case 'pa_region_shop':
                 $tags[] = 'regions';
                 break;
@@ -661,7 +691,7 @@ final class BTL_Invalidation
                 wc_delete_product_transients($productId);
             }
 
-            wp_cache_delete("variations_{$productId}", 'btl');
+            wp_cache_delete("variations_v2_{$productId}", 'btl');
 
             if (class_exists('BTL_GraphQL')) {
                 BTL_GraphQL::invalidate_archive_pricing($productId);
