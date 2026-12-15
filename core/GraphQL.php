@@ -193,10 +193,12 @@ final class BTL_GraphQL
     private static function region_attribute_meta_keys(): array
     {
         return BTL_Cache::remember(
-            'region_attribute_meta_keys_v2',
+            'region_attribute_meta_keys_v3',
             static function (): array {
                 $keys = [
                     'attribute_pa_region_shop',
+                    'attribute_pa_region-shop',
+                    'attribute_region-shop',
                     'attribute_region_shop',
                     'attribute_region',
                     'attribute_ریجن',
@@ -1683,7 +1685,7 @@ final class BTL_GraphQL
         $product_id = (int)$product_id;
         if ($product_id < 1) return;
 
-        foreach (['eu', 'us', 'ua'] as $region) {
+        foreach (array_keys(BTL_Region_Registry::all()) as $region) {
             BTL_Cache::delete(
                 'archive_pricing_v2_' . $product_id . '_' . md5(strtolower($region)),
                 'btl'
