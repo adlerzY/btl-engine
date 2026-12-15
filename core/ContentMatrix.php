@@ -441,14 +441,14 @@ final class BTL_Content_Matrix
     {
         register_graphql_object_type('ContentMatrixColumn', [
             'fields' => [
-                'key' => ['type' => ['non_null' => 'String']],
-                'label' => ['type' => ['non_null' => 'String']],
+                'key' => ['type' => ['non_null' => 'String'], 'resolve' => static fn($column) => $column['key']],
+                'label' => ['type' => ['non_null' => 'String'], 'resolve' => static fn($column) => $column['label']],
             ],
         ]);
 
         register_graphql_object_type('ContentMatrixItem', [
             'fields' => [
-                'name' => ['type' => ['non_null' => 'String']],
+                'name' => ['type' => ['non_null' => 'String'], 'resolve' => static fn($item) => $item['name']],
                 'includedIn' => [
                     'type' => ['non_null' => ['list_of' => ['non_null' => 'String']]],
                     'resolve' => static fn($item) => $item['included_in'] ?? [],
@@ -458,9 +458,15 @@ final class BTL_Content_Matrix
 
         register_graphql_object_type('ContentMatrix', [
             'fields' => [
-                'columns' => ['type' => ['non_null' => ['list_of' => ['non_null' => 'ContentMatrixColumn']]]],
-                'items' => ['type' => ['non_null' => ['list_of' => ['non_null' => 'ContentMatrixItem']]]],
-                'image' => ['type' => 'String'],
+                'columns' => [
+                    'type' => ['non_null' => ['list_of' => ['non_null' => 'ContentMatrixColumn']]],
+                    'resolve' => static fn($matrix) => $matrix['columns'] ?? [],
+                ],
+                'items' => [
+                    'type' => ['non_null' => ['list_of' => ['non_null' => 'ContentMatrixItem']]],
+                    'resolve' => static fn($matrix) => $matrix['items'] ?? [],
+                ],
+                'image' => ['type' => 'String', 'resolve' => static fn($matrix) => $matrix['image'] ?? null],
             ],
         ]);
 
