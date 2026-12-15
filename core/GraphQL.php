@@ -1790,11 +1790,9 @@ final class BTL_GraphQL
         return strtolower(trim((string)($aliases[0] ?? $regionSlug)));
     }
 
-    private static $sandboxArchive = [];
-
     private static function archive_read(string $key)
     {
-        return btl_is_sandbox_read() ? (self::$sandboxArchive[$key] ?? null) : BTL_Cache::get($key);
+        return BTL_Cache::get($key);
     }
 
     private static function archive_cache_key(int $productId, string $region): string
@@ -1896,8 +1894,7 @@ final class BTL_GraphQL
                 ? self::build_archive_pricing($children, $meta, $stock[$productId] ?? [], $region)
                 : self::empty_archive_pricing();
             $key = self::archive_cache_key($productId, $region);
-            if (btl_is_sandbox_read()) self::$sandboxArchive[$key] = $result;
-            else BTL_Cache::set($key, $result, 'btl', HOUR_IN_SECONDS);
+            BTL_Cache::set($key, $result, 'btl', HOUR_IN_SECONDS);
         }
     }
 

@@ -194,7 +194,15 @@ final class BTL_CdKey_Stock
     public static function cachedAvailableCount(int $productId, int $variationId): int
     {
         if ($productId < 1 || $variationId < 1) return 0;
-        if (btl_is_sandbox_read()) return (int)(BTL_Sandbox_Store::availableBatch([$variationId])[$variationId] ?? 0);
+        if (btl_is_sandbox_read()) {
+            static $sandboxCounts = [];
+            if (!isset($sandboxCounts[$productId])) {
+                $product = wc_get_product($productId);
+                $children = $product && $product->is_type('variable') ? $product->get_children() : [$productId];
+                $sandboxCounts[$productId] = BTL_Sandbox_Store::availableBatch($children);
+            }
+            return (int) ($sandboxCounts[$productId][$variationId] ?? 0);
+        }
         $counts = self::cachedAvailableCountsForProduct($productId);
         return (int)($counts[$variationId] ?? 0);
     }
