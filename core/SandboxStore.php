@@ -27,6 +27,7 @@ final class BTL_Sandbox_Store
             currency varchar(12) NOT NULL,
             status varchar(20) NOT NULL,
             simulated_keys longtext NULL,
+            simulated_events longtext NULL,
             created_at datetime NOT NULL,
             updated_at datetime NOT NULL,
             PRIMARY KEY  (id),
@@ -66,6 +67,25 @@ final class BTL_Sandbox_Store
         return $id;
     }
 
+    public static function find(string $id): ?array
+    {
+        if (!wp_is_uuid($id, 4)) {
+            return null;
+        }
+        global $wpdb;
+        $table = self::table();
+        $row = $wpdb->get_row($wpdb->prepare(
+            "SELECT * FROM {$table} WHERE id = %s", $id
+        ), ARRAY_A);
+        if (!$row) {
+            return null;
+        }
+        foreach (['simulated_keys', 'simulated_events'] as $field) {
+            $row[$field] = json_decode($row[$field] ?? '[]', true) ?: [];
+        }
+        return $row;
+    }
+
     // Atomic transition: no WooCommerce order, stock, key or notification hooks.
     public static function simulatePayment(string $id, bool $success): bool
     {
@@ -86,7 +106,13 @@ final class BTL_Sandbox_Store
         return $wpdb->update($table, [
             'status' => $success ? 'completed' : 'failed',
             'simulated_keys' => wp_json_encode($keys),
+            'simulated_events' => wp_json_encode($success ? [
+                ['channel' => 'sms', 'status' => 'suppressed'],
+                ['channel' => 'email', 'status' => 'suppressed'],
+                ['channel' => 'admin', 'status' => 'simulated'],
+                ['channel' => 'revalidation', 'status' => 'suppressed'],
+            ] : []),
             'updated_at' => current_time('mysql', true),
-        ], ['id' => $id, 'status' => 'pending'], ['%s','%s','%s'], ['%s','%s']) === 1;
+        ], ['id' => $id, 'status' => 'pending'], ['%s','%s','%s','%s'], ['%s','%s']) === 1;
     }
 }
