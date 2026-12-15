@@ -2,77 +2,19 @@
 defined('ABSPATH') || exit;
 
 
-/**
- * Staging traffic is anonymous and read-only until commerce is isolated.
- * The header is a restriction marker, never an authorization credential.
- */
-function btl_guard_staging_graphql($data, $request = null)
+function btl_sandbox_no_store_headers(): array
 {
-    if (!isset($_SERVER['HTTP_X_BTL_STAGING'])) {
-        return $data;
-    }
+    return [
+        'Cache-Control' => 'private, no-store, max-age=0',
+        'CDN-Cache-Control' => 'no-store',
+        'Cloudflare-CDN-Cache-Control' => 'no-store',
+        'Vercel-CDN-Cache-Control' => 'no-store',
+    ];
+}
 
-    $expected = defined('BTL_STAGING_SHARED_SECRET') ? (string) BTL_STAGING_SHARED_SECRET : '';
-    $provided = (string) ($_SERVER['HTTP_X_BTL_STAGING'] ?? '');
-
-    if (!defined('BTL_SANDBOX_ENABLED') || BTL_SANDBOX_ENABLED !== true || strlen($expected) < 32 || !hash_equals($expected, $provided)
-        || get_current_user_id() !== 0
-        || !empty($_SERVER['HTTP_AUTHORIZATION'])
-        || !empty($_SERVER['REDIRECT_HTTP_AUTHORIZATION'])
-        || !empty($_SERVER['HTTP_COOKIE'])
-        || !empty($_SERVER['HTTP_X_BTL_SESSION_ID'])
-        || !empty($_SERVER['HTTP_X_BTL_ADMIN_REQUEST'])
-        || !is_array($data) || !is_string($data['query'] ?? null)) {
-        throw new \GraphQL\Error\UserError('Staging request denied.');
-    }
-
-    if (strlen($data['query']) > 32768) {
-        throw new \GraphQL\Error\UserError('Staging query too large.');
-    }
-    global $wpdb;
-    $rateLock = 'btl_sandbox_read_' . md5(DB_NAME . $wpdb->prefix);
-    if ((int) $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, 0)', $rateLock)) !== 1) {
-        throw new \GraphQL\Error\UserError('Staging busy.');
-    }
-    try {
-        $window = (int) floor(time() / 60);
-        $rate = get_option('btl_sandbox_read_rate', []);
-        $count = (int) (($rate['window'] ?? 0) === $window ? ($rate['count'] ?? 0) : 0);
-        if ($count >= 60 || !update_option('btl_sandbox_read_rate', ['window' => $window, 'count' => $count + 1], false)) {
-            throw new \GraphQL\Error\UserError('Staging rate limit.');
-        }
-    } finally {
-        $wpdb->get_var($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $rateLock));
-    }
-    try {
-        $document = \GraphQL\Language\Parser::parse($data['query']);
-        $operations = 0;
-        foreach ($document->definitions as $definition) {
-            if ($definition instanceof \GraphQL\Language\AST\OperationDefinitionNode) {
-                ++$operations;
-                if ($definition->operation !== 'query') {
-                    throw new \RuntimeException('Read-only staging.');
-                }
-            }
-        }
-        if ($operations !== 1) {
-            throw new \RuntimeException('Exactly one query required.');
-        }
-    } catch (\Throwable $error) {
-        throw new \GraphQL\Error\UserError('Staging accepts one read-only query.');
-    }
-
-    btl_is_sandbox_read(true);
-    nocache_headers();
-    if (!headers_sent()) {
-        header('Cache-Control: private, no-store, max-age=0');
-        header('Vary: X-BTL-Staging', false);
-    }
-    add_filter('woocommerce_product_get_stock_quantity', 'btl_sandbox_stock_quantity', 99, 2);
-    add_filter('woocommerce_product_variation_get_stock_quantity', 'btl_sandbox_stock_quantity', 99, 2);
-    add_filter('woocommerce_product_get_stock_status', 'btl_sandbox_stock_status', 99, 2);
-    add_filter('woocommerce_product_variation_get_stock_status', 'btl_sandbox_stock_status', 99, 2);
-    return $data;
+function btl_is_sandbox_graphql_path(): bool
+{
+    return explode('?', $_SERVER['REQUEST_URI'] ?? '', 2)[0] === '/btl-sandbox-graphql';
 }
 
 function btl_is_sandbox_read(bool $activate = false): bool
@@ -82,16 +24,140 @@ function btl_is_sandbox_read(bool $activate = false): bool
     return $active;
 }
 
-function btl_sandbox_stock_quantity($value, $product)
+add_filter('graphql_is_graphql_http_request', static function ($isGraphQL) {
+    return $isGraphQL || btl_is_sandbox_graphql_path();
+});
+
+add_filter('graphql_response_headers_to_send', static function (array $headers): array {
+    if (!btl_is_sandbox_graphql_path() && !isset($_SERVER['HTTP_X_BTL_STAGING'])) return $headers;
+    foreach (btl_sandbox_no_store_headers() as $key => $value) {
+        foreach (array_keys($headers) as $existing) {
+            if (strcasecmp($key, $existing) === 0) unset($headers[$existing]);
+        }
+        $headers[$key] = $value;
+    }
+    if (btl_is_sandbox_read()) $headers['X-BTL-Sandbox-Response'] = $_SERVER['HTTP_X_BTL_SANDBOX_REQUEST'];
+    return $headers;
+}, PHP_INT_MAX);
+
+function btl_start_sandbox_graphql(): void
 {
-    if (!in_array($product->get_type(), ['simple', 'variation'], true)) return $value;
+    if (!btl_is_sandbox_graphql_path() && !isset($_SERVER['HTTP_X_BTL_STAGING'])) return;
+
+    $secret = defined('BTL_STAGING_SHARED_SECRET') ? (string) BTL_STAGING_SHARED_SECRET : '';
+    if (!btl_is_sandbox_graphql_path() || !defined('BTL_SANDBOX_ENABLED') || BTL_SANDBOX_ENABLED !== true ||
+        strlen($secret) < 32 || !hash_equals($secret, (string) ($_SERVER['HTTP_X_BTL_STAGING'] ?? '')) ||
+        !wp_is_uuid((string) ($_SERVER['HTTP_X_BTL_SANDBOX_REQUEST'] ?? ''), 4) ||
+        ($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST' || get_current_user_id() !== 0 ||
+        !empty($_SERVER['HTTP_AUTHORIZATION']) || !empty($_SERVER['REDIRECT_HTTP_AUTHORIZATION']) ||
+        !empty($_SERVER['HTTP_COOKIE']) || !empty($_SERVER['HTTP_X_BTL_SESSION_ID']) ||
+        !empty($_SERVER['HTTP_X_BTL_ADMIN_REQUEST'])) {
+        btl_reject_sandbox_graphql(403);
+    }
+    $body = file_get_contents('php://input', false, null, 0, 65537);
+    if ($body === false || strlen($body) > 65536) btl_reject_sandbox_graphql(413);
+    if (!BTL_Sandbox_Store::ready()) btl_reject_sandbox_graphql(503);
+
+    global $wpdb;
+    $rateLock = BTL_Sandbox_Store::lockName('_rate');
+    if ((int) $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, 0)', $rateLock)) !== 1) btl_reject_sandbox_graphql(429);
+    try {
+        $allowed = BTL_Sandbox_Store::consumeRate('btl_sandbox_read_rate', 60);
+    } finally {
+        $wpdb->get_var($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $rateLock));
+    }
+    if (!$allowed) btl_reject_sandbox_graphql(429);
+
+    // Keep a slot for the full execution, including the resolvers.
+    $slot = null;
+    for ($i = 0; $i < 3; ++$i) {
+        $candidate = BTL_Sandbox_Store::lockName('_read_' . $i);
+        if ((int) $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, 0)', $candidate)) === 1) {
+            $slot = $candidate;
+            break;
+        }
+    }
+    if ($slot === null) btl_reject_sandbox_graphql(429);
+    register_shutdown_function(static function () use ($wpdb, $slot): void {
+        $wpdb->get_var($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $slot));
+    });
+
+    add_filter('graphql_cache_is_object_cache_enabled', '__return_false', PHP_INT_MAX);
+    add_filter('wpgraphql_cache_wordpress_cache_enabled', '__return_false', PHP_INT_MAX);
+    add_filter('wpgraphql_cache_enable_cache_maps', '__return_false', PHP_INT_MAX);
+    add_filter('graphql_request_data', 'btl_guard_staging_graphql', 1);
+    add_filter('graphql_validation_rules', static function (array $rules): array {
+        $rules[] = new \GraphQL\Validator\Rules\QueryDepth(16);
+        $rules[] = new \GraphQL\Validator\Rules\QueryComplexity(500);
+        return $rules;
+    });
+}
+
+function btl_reject_sandbox_graphql(int $status): void
+{
+    foreach (btl_sandbox_no_store_headers() as $key => $value) header("{$key}: {$value}");
+    wp_send_json(['errors' => [['message' => 'Sandbox GraphQL unavailable.']]], $status);
+}
+
+function btl_guard_staging_graphql($data)
+{
+    if (!is_array($data) || !is_string($data['query'] ?? null) || strlen($data['query']) > 32768 ||
+        isset($data['queryId']) || isset($data['extensions'])) {
+        throw new \GraphQL\Error\UserError('Invalid Sandbox GraphQL request.');
+    }
+    try {
+        $document = \GraphQL\Language\Parser::parse($data['query']);
+        $operations = 0;
+        foreach ($document->definitions as $definition) {
+            if (!$definition instanceof \GraphQL\Language\AST\OperationDefinitionNode) continue;
+            ++$operations;
+            if ($definition->operation !== 'query') throw new RuntimeException('Read-only staging.');
+        }
+        if ($operations !== 1) throw new RuntimeException('Exactly one query required.');
+        // WooGraphQL stock aggregates and SQL filters use WooCommerce inventory tables.
+        \GraphQL\Language\Visitor::visit($document, [
+            'ObjectField' => static function ($field): void {
+                if ($field->name->value === 'stockStatus') throw new RuntimeException('Unsupported stock filter.');
+            },
+            'Argument' => static function ($argument): void {
+                if ($argument->name->value === 'calculateStockStatusCounts') throw new RuntimeException('Unsupported stock aggregation.');
+            },
+        ]);
+        if (isset($data['variables'])) {
+            $variables = is_array($data['variables']) ? wp_json_encode($data['variables']) : false;
+            if ($variables === false || preg_match('/"stockStatus"\s*:/', $variables)) {
+                throw new RuntimeException('Unsupported stock filter.');
+            }
+        }
+    } catch (Throwable $e) {
+        throw new \GraphQL\Error\UserError('Sandbox accepts one supported read-only query.');
+    }
+
+    btl_is_sandbox_read(true);
+    add_filter('woocommerce_product_get_stock_quantity', 'btl_sandbox_stock_quantity', 99, 2);
+    add_filter('woocommerce_product_variation_get_stock_quantity', 'btl_sandbox_stock_quantity', 99, 2);
+    add_filter('woocommerce_product_get_stock_status', 'btl_sandbox_stock_status', 99, 2);
+    add_filter('woocommerce_product_variation_get_stock_status', 'btl_sandbox_stock_status', 99, 2);
+    return $data;
+}
+
+function btl_sandbox_stock_quantity($value, $product): int
+{
+    if (!in_array($product->get_type(), ['simple', 'variation'], true)) return 0;
     return (int) (BTL_Sandbox_Store::availableBatch([$product->get_id()])[$product->get_id()] ?? 0);
 }
 
-function btl_sandbox_stock_status($value, $product)
+function btl_sandbox_stock_status($value, $product): string
 {
     if ($product->is_type('variable')) {
-        foreach (BTL_Sandbox_Store::availableBatch($product->get_children()) as $count) {
+        $children = get_posts([
+            'post_parent' => $product->get_id(),
+            'post_type' => 'product_variation',
+            'post_status' => 'publish',
+            'fields' => 'ids',
+            'numberposts' => -1,
+        ]);
+        foreach (BTL_Sandbox_Store::availableBatch($children) as $count) {
             if ($count > 0) return 'instock';
         }
         return 'outofstock';
@@ -99,7 +165,7 @@ function btl_sandbox_stock_status($value, $product)
     return btl_sandbox_stock_quantity($value, $product) > 0 ? 'instock' : 'outofstock';
 }
 
-add_filter('graphql_request_data', 'btl_guard_staging_graphql', 1, 2);
+add_action('graphql_process_http_request', 'btl_start_sandbox_graphql', 1);
 
 function btl_is_admin_graphql_request(): bool
 {
@@ -212,11 +278,26 @@ function btl_autoload_core_class(string $class): void
 
 spl_autoload_register('btl_autoload_core_class');
 
+add_filter('cron_schedules', static function (array $schedules): array {
+    $schedules['btl_sandbox_five_minutes'] = ['interval' => 300, 'display' => 'Sandbox every five minutes'];
+    return $schedules;
+});
+
 if (defined('WP_CLI') && WP_CLI && class_exists('WP_CLI')) {
     WP_CLI::add_command('btl sandbox install', static function (): void {
-        BTL_Sandbox_Store::install();
-        if (!wp_next_scheduled('btl_sandbox_expire_pending')) wp_schedule_event(time() + 60, 'hourly', 'btl_sandbox_expire_pending');
-        WP_CLI::success('Sandbox schema installation requested.');
+        try {
+            BTL_Sandbox_Store::install();
+            $hook = 'btl_sandbox_expire_pending';
+            if (wp_get_schedule($hook) !== 'btl_sandbox_five_minutes') {
+                $cleared = wp_clear_scheduled_hook($hook, [], true);
+                if (is_wp_error($cleared) || wp_schedule_event(time() + 60, 'btl_sandbox_five_minutes', $hook, [], true) !== true) {
+                    throw new RuntimeException('Sandbox expiration could not be scheduled.');
+                }
+            }
+        } catch (Throwable $e) {
+            WP_CLI::error($e->getMessage());
+        }
+        WP_CLI::success('Sandbox schema and expiration schedule ready.');
     });
 }
 
