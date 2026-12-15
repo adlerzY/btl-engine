@@ -34,6 +34,10 @@ final class BTL_Admin_Permissions
             return self::$requestCache[$userId];
         }
 
+        if (user_can($userId, 'manage_options')) {
+            return self::$requestCache[$userId] = self::ALL;
+        }
+
         $saved = get_user_meta($userId, self::META_KEY, true);
         if (is_array($saved)) {
             return self::$requestCache[$userId] = self::sanitize($saved);
@@ -60,7 +64,7 @@ final class BTL_Admin_Permissions
         $clean = self::sanitize($permissions);
         $updated = update_user_meta($userId, self::META_KEY, $clean) !== false;
         if ($updated) {
-            self::$requestCache[$userId] = $clean;
+            unset(self::$requestCache[$userId]);
         }
         return $updated;
     }
