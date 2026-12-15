@@ -76,6 +76,7 @@ function btl_autoload_core_class(string $class): void
     if ($map === null) {
         $map = [
             'BTL_Helpers' => 'Helpers.php',
+            'BTL_Sandbox_Store' => 'SandboxStore.php',
             'BTL_Pricing_Fields' => 'PricingFields.php',
             'BTL_Pricing_Settings' => 'PricingSettings.php',
             'BTL_Region_Registry' => 'RegionRegistry.php',
@@ -156,6 +157,14 @@ function btl_autoload_core_class(string $class): void
 }
 
 spl_autoload_register('btl_autoload_core_class');
+
+if (defined('WP_CLI') && WP_CLI && class_exists('WP_CLI')) {
+    WP_CLI::add_command('btl sandbox install', static function (): void {
+        BTL_Sandbox_Store::install();
+        WP_CLI::success('Sandbox schema installation requested.');
+    });
+}
+
 
 BTL_Migrations::boot();
 BTL_Otp::boot();
