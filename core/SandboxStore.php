@@ -64,7 +64,15 @@ final class BTL_Sandbox_Store
             updated_at datetime NOT NULL,
             PRIMARY KEY  (id),
             KEY status_created (status,created_at)
-        ) {$charset};");
+        ) ENGINE=InnoDB {$charset};");
+        $inventory = self::inventoryTable();
+        dbDelta("CREATE TABLE {$inventory} (
+            product_id bigint unsigned NOT NULL,
+            available int unsigned NOT NULL,
+            reserved int unsigned NOT NULL DEFAULT 0,
+            sold int unsigned NOT NULL DEFAULT 0,
+            PRIMARY KEY  (product_id)
+        ) ENGINE=InnoDB {$charset};");
     }
 
     // Internal storage primitive. Not exposed to GraphQL or REST.
@@ -137,18 +145,29 @@ final class BTL_Sandbox_Store
         return $row;
     }
 
+    public static function expirePending(): void
+    {
+        global $wpdb;
+        $table = self::table();
+        $ids = $wpdb->get_col($wpdb->prepare("SELECT id FROM {$table} WHERE status = 'pending' AND created_at <= %s ORDER BY created_at LIMIT 100", gmdate('Y-m-d H:i:s', time() - 1800)));
+        foreach ($ids ?: [] as $id) self::simulatePayment($id, false, true);
+    }
+
     // Atomic transition: no WooCommerce order, stock, key or notification hooks.
-    public static function simulatePayment(string $id, bool $success): bool
+    public static function simulatePayment(string $id, bool $success, bool $expire = false): bool
     {
         global $wpdb;
         $table = self::table();
         if ($wpdb->query("START TRANSACTION") === false) return false;
         try {
-        $row = $wpdb->get_row($wpdb->prepare("SELECT product_id, quantity FROM {$table} WHERE id = %s AND status = 'pending' FOR UPDATE", $id), ARRAY_A);
+        $row = $wpdb->get_row($wpdb->prepare("SELECT product_id, quantity, created_at FROM {$table} WHERE id = %s AND status = 'pending' FOR UPDATE", $id), ARRAY_A);
         $quantity = (int) ($row["quantity"] ?? 0);
         if ($quantity < 1 || $quantity > 10) {
             throw new RuntimeException("Invalid sandbox order.");
         }
+        $expired = strtotime($row["created_at"] . " UTC") <= time() - 1800;
+        if ($expire && !$expired) throw new RuntimeException("Reservation still active.");
+        if ($expired) { $success = false; $expire = true; }
         $keys = [];
         if ($success) {
             for ($i = 0; $i < $quantity; ++$i) {
@@ -156,7 +175,7 @@ final class BTL_Sandbox_Store
             }
         }
         $updated = $wpdb->update($table, [
-            'status' => $success ? 'completed' : 'failed',
+            'status' => $expire ? 'expired' : ($success ? 'completed' : 'failed'),
             'simulated_keys' => wp_json_encode($keys),
             'simulated_events' => wp_json_encode($success ? [
                 ['channel' => 'sms', 'status' => 'suppressed'],
@@ -170,7 +189,7 @@ final class BTL_Sandbox_Store
         $column = $success ? 'sold' : 'available';
         if ($updated !== 1 || $wpdb->query($wpdb->prepare("UPDATE {$inventory} SET reserved = reserved - %d, {$column} = {$column} + %d WHERE product_id = %d AND reserved >= %d", $quantity, $quantity, (int) $row['product_id'], $quantity)) !== 1) throw new RuntimeException('Sandbox settlement failed.');
         if ($wpdb->query('COMMIT') === false) throw new RuntimeException('Sandbox commit failed.');
-        return true;
+        return !$expire || $expired;
         } catch (Throwable $e) {
             $wpdb->query('ROLLBACK');
             return false;
