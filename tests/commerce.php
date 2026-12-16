@@ -75,6 +75,39 @@ $calculate->invoke(null, $product, []);
 check(BTL_Price_Engine::resolveDeliveryPrice($product,'gift') === 1625000.0 &&
     BTL_Price_Engine::resolveDeliveryPrice($product,'code') === 1584000.0, 'chained final adjustments without extra commission');
 check(!$calculate->invoke(null, $product, ['USD'=>123456]), 'fixed source chain unaffected by rate');
+
+$foreign = [
+    'direct' => ['mode'=>'auto'],
+    'gift' => ['mode'=>'base_from_direct', 'base_offset'=>'۲٫۵'],
+    'code' => ['mode'=>'from_gift', 'percent'=>'', 'offset'=>'100'],
+];
+$foreignProduct = new WC_Product();
+$foreignProduct->meta[BTL_Manual_Pricing::KEY] = BTL_Manual_Pricing::parse($foreign);
+foreach ([100000, 120000] as $rate) {
+    $calculate->invoke(null, $foreignProduct, ['USD'=>$rate]);
+    $gift = round(12.5 * $rate * 0.85);
+    check(BTL_Price_Engine::resolveDeliveryPrice($foreignProduct,'gift') === $gift &&
+        BTL_Price_Engine::resolveDeliveryPrice($foreignProduct,'code') === $gift + 100, 'base and final dependencies at rate ' . $rate);
+}
+$calculate->invoke(null, $foreignProduct, []);
+check(BTL_Price_Engine::resolveDeliveryPrice($foreignProduct, 'gift') === null, 'base dependency unavailable without rate');
+$foreign['direct'] = ['mode'=>'fixed', 'amount'=>'1500000'];
+$foreignProduct->meta[BTL_Manual_Pricing::KEY] = BTL_Manual_Pricing::parse($foreign);
+$calculate->invoke(null, $foreignProduct, ['USD'=>100000]);
+check(BTL_Price_Engine::resolveDeliveryPrice($foreignProduct, 'gift') === null, 'fixed toman price has no foreign base');
+$fraction = $foreign;
+$fraction['direct'] = ['mode'=>'auto'];
+$fraction['gift'] = ['mode'=>'base_from_direct', 'base_offset'=>'0.2'];
+$fraction['code'] = ['mode'=>'base_from_gift', 'base_offset'=>'-0.3'];
+$bases = BTL_Manual_Pricing::applyBaseDependencies(['direct'=>'0.1'], BTL_Manual_Pricing::parse($fraction));
+check($bases['gift'] === 0.3 && $bases['code'] === null, 'foreign offsets accumulate exactly and reject zero');
+$foreign['direct'] = ['mode'=>'base_from_code', 'base_offset'=>'1'];
+try {
+    BTL_Manual_Pricing::parse($foreign);
+    throw new RuntimeException('mixed cycle accepted');
+} catch (InvalidArgumentException $e) {
+    check($e->getMessage() === 'circular_price', 'reject mixed dependency cycles');
+}
 $dependent['direct'] = ['mode'=>'from_code','percent'=>'','offset'=>''];
 try {
     BTL_Manual_Pricing::parse($dependent);
@@ -247,6 +280,15 @@ $results = BTL_Rate_Preview::extract($html, [
 ]);
 check($results['USD']['toman'] == 100000 && $results['EUR']['toman'] == 110000.5 && $results['EUR']['pathIndex'] === 1, 'one page, two rates, fallback, units');
 check(array_column($results, 'error') === ['ambiguous','unit_mismatch','check_change','not_found'], 'reject ambiguous, wrong unit, spike and missing');
+try {
+    BTL_Rate_Preview::extract($html, []);
+    throw new RuntimeException('empty rate configuration accepted');
+} catch (InvalidArgumentException $e) {
+    check($e->getMessage() === 'invalid_input', 'reject empty extraction config');
+}
+$invalidTolerance = BTL_Rate_Preview::extract($html, ['USD'=>$dollar + ['previousToman'=>1,'maxChangePercent'=>'1e999']]);
+check($invalidTolerance['USD']['error'] === 'check_change', 'reject unbounded rate threshold');
+check(BTL_Region_Registry::matches(rawurlencode('آمريكا'), 'us'), 'encoded Arabic and Persian region aliases agree');
 
 define('BTL_TIMELINE_TEST', true);
 require_once __DIR__ . '/../tools/delivery-timeline.php';

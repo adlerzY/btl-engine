@@ -285,6 +285,21 @@ final class BTL_Price_Engine
                 $globalCommission, $rate, $manual[$method]['final'] ?? null
             );
         }
+        $baseRules = $manual ? array_filter($manual, static fn ($rule): bool => isset($rule['baseOffset'])) : [];
+        if ($baseRules) {
+            $bases = BTL_Manual_Pricing::applyBaseDependencies([
+                'direct' => $variation->get_meta('base_foreign_price'),
+                'gift' => $variation->get_meta('_btl_gift_price'),
+                'code' => $variation->get_meta('_btl_code_price'),
+            ], $manual);
+            foreach (array_keys($baseRules) as $method) {
+                $foreign = $bases[$method];
+                $prices[$method] = [null, null];
+                if ($foreign === null || $rate === null || !is_finite($rate) || $rate <= 0 || $foreign * $rate > 999999999999) continue;
+                $converted = self::foreignToToman($foreign, $rate, $globalCommission, $gameDiscount, $commissionDiscount);
+                if (min($converted) > 0 && max($converted) <= 999999999999) $prices[$method] = $converted;
+            }
+        }
         $prices = BTL_Manual_Pricing::applyDependencies($prices, $manual);
         [$regularPrice, $activePrice] = $prices['direct'];
         $dirty = self::sync_prices(

@@ -1,7 +1,7 @@
 (() => {
   const root = document.getElementById('btl-fields-editor');
   if (!root) return;
-  const { fields, children, library, canShare } = JSON.parse(root.dataset.config);
+  const { fields, children, library, canShare, version } = JSON.parse(root.dataset.config);
   const payload = document.getElementById('btl-fields-payload');
   const shared = new Set();
   const types = { digits: 'شناسه عددی', text: 'متن', select: 'انتخاب از فهرست' };
@@ -81,7 +81,7 @@
     if (!preview.childElementCount) preview.textContent = 'هنوز فیلدی تعریف نشده است.';
   }
   function update(redraw = true) {
-    payload.value = JSON.stringify({fields,share:fields.flatMap((f,i) => shared.has(f) ? [i] : [])});
+    payload.value = JSON.stringify({version,fields,share:fields.flatMap((f,i) => shared.has(f) ? [i] : [])});
     if (redraw) render(); else drawPreview();
   }
   function render() {

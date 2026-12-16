@@ -42,8 +42,9 @@ final class BTL_Admin
             .btl-method-pricing > div input { float: none !important; }
             .btl-method-pricing:has(option[value="auto"]:checked) > div,
             .btl-method-pricing:has(option[value="fixed"]:checked) > div:not(.btl-input-amount),
-            .btl-method-pricing:has(option[value="multiply"]:checked) > :is(.btl-input-percent, .btl-input-offset),
-            .btl-method-pricing:has(option[value^="from_"]:checked) > :is(.btl-input-amount, .btl-input-factor) { display:none; }
+            .btl-method-pricing:has(option[value="multiply"]:checked) > :is(.btl-input-percent, .btl-input-offset, .btl-input-base_offset),
+            .btl-method-pricing:has(option[value^="from_"]:checked) > :is(.btl-input-amount, .btl-input-factor, .btl-input-base_offset),
+            .btl-method-pricing:has(option[value^="base_from_"]:checked) > div:not(.btl-input-base_offset) { display:none; }
         </style>
         <?php
     }
