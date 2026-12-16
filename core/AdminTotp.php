@@ -209,17 +209,19 @@ final class BTL_Admin_Totp
 
     private static function verifyCode(string $secret, string $code): bool
     {
-        if (strlen($code) !== self::DIGITS || !ctype_digit($code)) {
-            return false;
-        }
+        return self::matchingTimeSlice($secret, $code) !== null;
+    }
 
+    public static function matchingTimeSlice(string $secret, string $code): ?int
+    {
+        if (strlen($code) !== self::DIGITS || !ctype_digit($code)) return null;
         $timeSlice = (int) floor(time() / self::PERIOD);
         for ($i = -1; $i <= 1; $i++) {
             if (hash_equals(self::calculateOtp($secret, $timeSlice + $i), $code)) {
-                return true;
+                return $timeSlice + $i;
             }
         }
-        return false;
+        return null;
     }
 
     private static function calculateOtp(string $secret, int $timeSlice): string

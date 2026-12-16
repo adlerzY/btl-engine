@@ -324,6 +324,31 @@ final class BTL_Sandbox_Store
         return $row && self::isOwner($row, $owner) ? self::present($row) : null;
     }
 
+    public static function customerOrders(string $owner): array
+    {
+        global $wpdb;
+        $table = self::table();
+        // One configured customer. Return summaries only, with keys fetched by owned status.
+        $rows = $wpdb->get_results($wpdb->prepare(
+            "SELECT id,status,created_at FROM {$table} WHERE owner_hash = %s ORDER BY created_at DESC LIMIT 20",
+            $owner
+        ), ARRAY_A);
+        if ($wpdb->last_error) throw new RuntimeException('Orders unavailable.');
+        return ['orders' => $rows ?: []];
+    }
+
+    public static function adminSnapshot(): array
+    {
+        global $wpdb;
+        $inventory = self::inventoryTable();
+        $orders = self::table();
+        $stock = $wpdb->get_results("SELECT product_id,available,reserved,sold FROM {$inventory} ORDER BY product_id DESC LIMIT 100", ARRAY_A);
+        if ($wpdb->last_error) throw new RuntimeException('Inventory unavailable.');
+        $recent = $wpdb->get_results("SELECT id,status,created_at FROM {$orders} ORDER BY created_at DESC LIMIT 20", ARRAY_A);
+        if ($wpdb->last_error) throw new RuntimeException('Orders unavailable.');
+        return ['stock' => $stock ?: [], 'orders' => $recent ?: []];
+    }
+
     public static function isExpired(array $row): bool
     {
         return $row['created_at'] <= gmdate('Y-m-d H:i:s', time() - self::RESERVATION_SECONDS);
