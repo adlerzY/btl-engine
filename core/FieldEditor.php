@@ -20,9 +20,11 @@ final class BTL_Field_Editor
     public static function render(WP_Post $post): void
     {
         $id = (int)$post->ID;
-        $fields = get_post_meta($id, BTL_Delivery_Fields::DRAFT, true) ?: [];
+        $draft = get_post_meta($id, BTL_Delivery_Fields::DRAFT, true);
+        $fields = is_array($draft) ? $draft : [];
         $data = [
             'fields'=>$fields, 'children'=>self::children($id),
+            'version'=>BTL_Catalog_Fields::version($draft),
             'library'=>array_values(get_option(BTL_Delivery_Fields::LIBRARY, [])),
             'canShare'=>current_user_can('manage_woocommerce'),
         ];
@@ -45,6 +47,10 @@ final class BTL_Field_Editor
             $data = json_decode(wp_unslash($raw), true, 10, JSON_THROW_ON_ERROR);
             if (!is_array($data['fields'] ?? null) || !is_array($data['share'] ?? null)) {
                 throw new InvalidArgumentException('فرم ناقص است.');
+            }
+            $draft = get_post_meta($id, BTL_Delivery_Fields::DRAFT, true);
+            if (($data['version'] ?? '') !== BTL_Catalog_Fields::version($draft)) {
+                throw new InvalidArgumentException('پیش‌نویس تغییر کرده است. صفحه را دوباره بارگذاری کنید.');
             }
             $fields = BTL_Delivery_Fields::parse($data['fields'], self::children($id));
             $library = get_option(BTL_Delivery_Fields::LIBRARY, []);

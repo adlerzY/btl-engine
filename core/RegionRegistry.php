@@ -89,6 +89,7 @@ final class BTL_Region_Registry
 
     private static function lower(string $value): string
     {
+        $value = strtr($value, ['ي'=>'ی', 'ك'=>'ک']);
         return function_exists('mb_strtolower') ? mb_strtolower($value, 'UTF-8') : strtolower($value);
     }
 }

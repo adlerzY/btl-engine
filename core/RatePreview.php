@@ -6,7 +6,7 @@ final class BTL_Rate_Preview
 {
     public static function extract(string $html, array $fields): array
     {
-        if ($html === '' || strlen($html) > 2097152 || !preg_match('//u', $html) || count($fields) > 50) {
+        if ($html === '' || strlen($html) > 2097152 || !preg_match('//u', $html) || !$fields || count($fields) > 50) {
             throw new InvalidArgumentException('invalid_input');
         }
 
@@ -52,13 +52,14 @@ final class BTL_Rate_Preview
                 throw new InvalidArgumentException('invalid_value');
             }
             if ($parts[3] !== $unit) throw new InvalidArgumentException('unit_mismatch');
-            $value = (float)(str_replace(',', '', $parts[1]) . $parts[2]);
+            $value = (float)(str_replace(',', '', $parts[1]) . ($parts[2] ?? ''));
             $toman = $unit === 'ریال' ? $value / 10 : $value;
             if (!is_finite($toman) || $toman <= 0 || $toman > 999999999999) throw new InvalidArgumentException('out_of_range');
             $previous = $config['previousToman'] ?? null;
             $limit = $config['maxChangePercent'] ?? null;
             if ($previous !== null || $limit !== null) {
-                if (!is_numeric($previous) || $previous <= 0 || !is_numeric($limit) || $limit < 0 ||
+                if (!is_numeric($previous) || !is_finite((float)$previous) || $previous <= 0 ||
+                    !is_numeric($limit) || !is_finite((float)$limit) || $limit < 0 ||
                     abs($toman - $previous) * 100 > $previous * $limit) {
                     throw new InvalidArgumentException('check_change');
                 }
