@@ -211,6 +211,7 @@ function btl_autoload_core_class(string $class): void
             'BTL_Sandbox_Store' => 'SandboxStore.php',
             'BTL_Sandbox_Admin' => 'SandboxAdmin.php',
             'BTL_Sandbox_Api' => 'SandboxApi.php',
+            'BTL_Sandbox_Auth' => 'SandboxAuth.php',
             'BTL_Sandbox_Woo_Session' => 'SandboxWooSession.php',
             'BTL_Pricing_Fields' => 'PricingFields.php',
             'BTL_Pricing_Settings' => 'PricingSettings.php',
